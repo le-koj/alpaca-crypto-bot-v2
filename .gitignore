@@ -8,6 +8,12 @@ __pycache__/
 .env
 logs/*
 !logs/.gitkeep
+analytics/
 
 # OS
 .DS_Store
+
+# Temp files
+*.patch
+*.diff
+old-patches/

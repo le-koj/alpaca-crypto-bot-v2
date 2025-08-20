@@ -1,7 +1,51 @@
 # trading_bot.py
+"""Alpaca Crypto Trading Bot (SMA/ATR/RSI with trailing stop)
+
+This module implements a production‑oriented crypto trading bot for Alpaca that:
+
+- Fetches historical OHLCV bars and computes **SMA**, **ATR**, and **RSI** indicators.
+- Consumes **live** 1‑minute bars via Alpaca’s websocket, aggregates them into configurable
+  N‑minute bars, and runs a deterministic entry/exit policy:
+    • **Entry**: SMA_short > SMA_medium > SMA_long and RSI > 50, with position size
+      derived from account equity × `risk_percentage`.
+    • **Exit**: **ATR‑based trailing stop** that updates as price advances; stopout
+      triggers a SELL.
+- Places **LIMIT** orders for BUY/SELL through Alpaca’s trading API.
+- Persists operational events to:
+    • **Structured JSON logs** (stdout) using a small logger (`logging_setup.LOG`).
+    • **Parquet analytics dataset** using `ParquetSink` (e.g., `analytics/trades`, `analytics/equity`,
+      `analytics/stop_updates`), partitioned by date and compatible with local FS or S3.
+    • Optional **CSV files** for development/tests (toggle with `enable_csv_logs`).
+
+Key design choices
+------------------
+- **Isolation of side‑effects**: Indicator math is pure (`add_indicators` is `@staticmethod`),
+  useful for backtests and unit tests.
+- **Robust streaming**: Alpaca `.run()` is executed in background threads to avoid nested
+  event loop issues; shutdown is graceful.
+- **Append‑only analytics**: Each event is written as a Parquet row; CSV persists a rolling
+  table for human inspection during development.
+- **Timezones**: UTC timestamps for logs/analytics; data fetch uses `timezone` from config
+  for the `start` anchor.
+
+Environment variables
+---------------------
+- `ALPACA_API_KEY`, `ALPACA_API_SECRET` (or pass explicitly).
+- Optional: `ENV` and `APP_VERSION` for log enrichment.
+
+See also
+--------
+- `alpaca_crypto_bot/parquet_sink.py` for Parquet writing.
+- `alpaca_crypto_bot/logging_setup.py` for JSON logging to stdout.
+
+This file defines:
+- `TradingBotConfig`: parameters for indicators, risk, aggregation, logging, analytics.
+- `TradingBot`: the live trading engine with account/data access, indicator calc, trade logic,
+  live streaming, and logging/analytics integration.
+"""
 from __future__ import annotations
 
-import os
+import os, logging
 from contextlib import suppress
 import asyncio
 from dataclasses import dataclass, field
@@ -34,10 +78,73 @@ from alpaca.trading.enums import (
 )
 from alpaca.common.exceptions import APIError
 
+from alpaca_crypto_bot.logging_setup import LOG, get_logger
+from alpaca_crypto_bot.parquet_sink import ParquetSink
+
 
 @dataclass
 class TradingBotConfig:
-    """Configuration for TradingBot."""
+    """Configuration container for :class:`TradingBot`.
+
+    Parameters
+    ----------
+    symbol : str, default "XRP/USD"
+        Quote‑currency trading symbol used across data and trading endpoints.
+    symbol_alt : str, default "XRPUSD"
+        Alternative symbol format sometimes used by Alpaca positions API.
+    paper : bool, default True
+        If True, targets Alpaca paper trading; otherwise live trading.
+    timezone : str, default "America/New_York"
+        IANA timezone used to compute the `start` time for historical bars.
+
+    sma_periods : List[int], default [20, 50, 200]
+        Windows for simple moving averages (short, medium, long).
+    atr_period : int, default 14
+        Window for Average True Range.
+    rsi_period : int, default 14
+        Window for Relative Strength Index.
+
+    stop_multiplier : float, default 15.0
+        ATR multiple used to compute trailing stop (stop = close − ATR × multiplier).
+    risk_percentage : float, default 0.001
+        Fraction of account equity used to size a new position (e.g., 0.001 = 0.1%).
+
+    history_days_back : int, default 365
+        Lookback horizon for initial historical bars.
+    history_timeframe : TimeFrame, default 3‑minute
+        Timeframe for initial historical bars and ongoing bar aggregation target.
+
+    bar_agg_minutes : int, default 3
+        Number of 1‑minute bars to aggregate into a synthetic bar used by the
+        trading logic (must match `history_timeframe` minutes).
+
+    trade_api_url, trade_api_wss, data_api_url, stream_data_wss : str
+        Endpoint overrides primarily for paper/live selection.
+
+    logs_dir : str, default "./logs"
+        Directory for development CSV logs (trade/equity/stop). In production you
+        typically disable CSV and rely on JSON logs + Parquet analytics.
+
+    Derived Paths
+    -------------
+    trade_log_path, stop_change_log_path, equity_log_path : str
+        CSV paths resolved at `__post_init__`.
+
+    Analytics & Logging
+    -------------------
+    analytics_uri : str, default "./analytics"
+        Base URI for Parquet analytics datasets. Supports local paths or S3 URIs
+        (e.g., "s3://bucket/prefix").
+    enable_csv_logs : bool, default True
+        If True, also write CSV logs (useful for tests/dev). Disable in production.
+    log_level : str, default "INFO"
+        Python logging level name for the structured logger.
+
+    Notes
+    -----
+    - Parquet writing requires `pyarrow`.
+    - JSON logs are emitted to stdout and are platform‑friendly (Render/Fly/etc.).
+    """
     
     print(f"\n-------- Setting TradeBot Configuration -------\n")
     
@@ -57,7 +164,7 @@ class TradingBotConfig:
 
     # Data settings
     history_days_back: int = 365
-    history_timeframe: TimeFrame = TimeFrame(amount=3, unit=TimeFrameUnit.Minute)  # matches your 3-min aggregation
+    history_timeframe: TimeFrame = TimeFrame(amount=15, unit=TimeFrameUnit.Minute)  # matches your 3-min aggregation
 
     # Streaming aggregation of 1-min bars to N-minute bars
     bar_agg_minutes: int = 3  # keep as in your code (previously 15 in docstring)
@@ -73,8 +180,13 @@ class TradingBotConfig:
     trade_log_path: str = field(init=False)
     stop_change_log_path: str = field(init=False)
     equity_log_path: str = field(init=False)
+    
+    analytics_uri: str = "./analytics"   # local dir or s3://bucket/prefix
+    enable_csv_logs: bool = True         # keep CSV during dev/tests
+    log_level: str = "INFO"
 
     def __post_init__(self) -> None:
+        """Create log directory and resolve CSV output paths."""
         os.makedirs(self.logs_dir, exist_ok=True)
         self.trade_log_path = os.path.join(self.logs_dir, "live_trade_log.csv")
         self.stop_change_log_path = os.path.join(self.logs_dir, "live_stoploss_change_log.csv")
@@ -82,7 +194,39 @@ class TradingBotConfig:
 
 
 class TradingBot:
-    """Alpaca crypto trading bot with SMA/ATR/RSI logic and trailing stop-loss."""
+    """Live Alpaca crypto trading engine implementing SMA/ATR/RSI logic.
+
+    This class encapsulates:
+      - Account and order management through Alpaca’s Trading API.
+      - Historical and live market data access through Alpaca’s Data API.
+      - SMA/ATR/RSI indicator computation and trading rules.
+      - Live streaming of 1‑minute bars with aggregation to N‑minute bars.
+      - Structured JSON logging to stdout and Parquet analytics datasets.
+      - Optional CSV logging for development/tests.
+
+    Typical usage
+    -------------
+    >>> cfg = TradingBotConfig(symbol="XRP/USD", risk_percentage=0.001)
+    >>> bot = TradingBot(config=cfg)
+    >>> asyncio.run(bot.run())
+
+    Threading and asyncio
+    ---------------------
+    Alpaca stream clients use their own event loops internally. To avoid
+    conflicts (`asyncio.run() cannot be called from a running event loop`),
+    this bot runs each stream’s `.run()` in a **background thread** via
+    `loop.run_in_executor(None, stream.run)`, while coordinating handlers
+    on the main asyncio loop.
+
+    Logging & Analytics
+    -------------------
+    - `LOG` emits one JSON object per event (e.g., "startup", "trade_event",
+      "equity_snapshot", "stop_trail_update", "parquet_write_error").
+    - `ParquetSink` writes one row per event into partitioned datasets under
+      `analytics_uri`, e.g.:
+        `analytics/trades/dt=YYYY-MM-DD/<uuid>.parquet`
+    - CSV files remain enabled by default for dev/tests (`enable_csv_logs=True`).
+    """
 
     def __init__(
         self,
@@ -90,13 +234,37 @@ class TradingBot:
         api_secret: Optional[str] = None,
         config: Optional[TradingBotConfig] = None,
     ) -> None:
-        """
-        Args:
-            api_key: Alpaca API key. If None, reads from env `ALPACA_API_KEY`.
-            api_secret: Alpaca API secret. If None, reads from env `ALPACA_API_SECRET`.
-            config: TradingBotConfig instance. Defaults to sensible values for paper trading.
+        """Initialize clients, streams, stateful DataFrames, and logging sinks.
+
+        Parameters
+        ----------
+        api_key : str, optional
+            Alpaca API key. If not provided, read from `ALPACA_API_KEY`.
+        api_secret : str, optional
+            Alpaca API secret. If not provided, read from `ALPACA_SECRET_KEY`.
+        config : TradingBotConfig, optional
+            Configuration. If omitted, uses defaults suitable for paper trading.
+
+        Raises
+        ------
+        ValueError
+            If API key/secret are not provided and not found in environment.
         """
         self.cfg = config or TradingBotConfig()
+        
+        # Initialize logger and sink
+        get_logger().setLevel(getattr(logging, self.cfg.log_level.upper(), logging.INFO))
+        self.sink = ParquetSink(self.cfg.analytics_uri)
+        LOG.info("startup", extra={
+            "symbol": getattr(self.cfg, "symbol", "UNKNOWN"),
+            "paper": getattr(self.cfg, "paper", True),
+            "sma_periods": getattr(self.cfg, "sma_periods", []),
+            "atr_period": getattr(self.cfg, "atr_period", None),
+            "rsi_period": getattr(self.cfg, "rsi_period", None),
+            "stop_multiplier": self.cfg.stop_multiplier,
+            "analytics_uri": self.cfg.analytics_uri,
+        })
+
         self.api_key = api_key or os.getenv("ALPACA_API_KEY")
         self.api_secret = api_secret or os.getenv("ALPACA_SECRET_KEY")
 
@@ -159,7 +327,21 @@ class TradingBot:
     # ---------- Setup & Utilities ----------
 
     def _maybe_load_logs(self) -> None:
-        """Load logs from disk if there are open positions (resume trailing stop)."""
+        """Restore CSV logs if a position exists, and sync the trailing stop.
+
+        Behavior
+        --------
+        If the account currently has open positions and CSV logs exist, this will:
+        1) Load `trade_log_df` and `stop_change_log_df` from disk.
+        2) If the last recorded stop in the stop‑change log is greater than the stop
+           in the last trade row, update the trade log’s stop to match (resume trail).
+        3) Persist the updated trade log CSV.
+
+        Notes
+        -----
+        - This method is a best‑effort helper; any error will be surfaced as a warning.
+        - Parquet analytics do not need restoration; they are append‑only artifacts.
+        """
         try:
             positions = self.get_all_positions()
             if positions:
@@ -178,9 +360,24 @@ class TradingBot:
             
     # ---------- Helper Functions ----------
     def _append_row(self, df: pd.DataFrame, row: dict) -> None:
-        """
-        Append a single row to `df` without triggering Pandas' concat-on-empty warning.
-        Ensures NA types are compatible with column dtypes.
+        """Append a single row to a typed DataFrame without dtype churn.
+
+        This helper normalizes:
+        - Missing numeric values to `np.nan` (to preserve float dtypes).
+        - Missing strings to `pd.NA` (to preserve `StringDtype`).
+        - Datetime values to timezone‑aware `pd.Timestamp` in UTC.
+
+        Parameters
+        ----------
+        df : pandas.DataFrame
+            Target DataFrame with pre‑declared dtypes.
+        row : dict
+            Row values keyed by column name. Missing keys become NA/NaN.
+
+        Notes
+        -----
+        This avoids Pandas warnings about concat with empty/all‑NA frames and keeps
+        your schema stable across appends.
         """
         # Normalize missing values so float columns get NaN (not None), strings get <NA>
         normalized = {}
@@ -217,35 +414,44 @@ class TradingBot:
     # ---------- Account & Orders ----------
 
     def get_all_positions(self):
-        """Return all open positions."""
+        """Return all open positions via Alpaca Trading API."""
         return self.trade_client.get_all_positions()
 
     def close_all_positions(self):
-        """Close all positions and cancel open orders."""
+        """Close all open positions and cancel any outstanding orders."""
         return self.trade_client.close_all_positions(cancel_orders=True)
 
     def get_all_open_orders(self):
-        """Return all open orders."""
+        """Return all open orders (status=OPEN) via Alpaca Trading API."""
         params = GetOrdersRequest(status=QueryOrderStatus.OPEN)
         return self.trade_client.get_orders(params)
 
     def get_account_equity(self) -> float:
-        """Return current account equity."""
+        """Fetch current account equity as a float (USD)."""
         account = self.trade_client.get_account()
         return float(account.equity)
 
     # ---------- Market Data ----------
 
     def get_current_price(self, symbol: str, side: str = "ASK") -> float:
-        """
-        Get current quote price.
+        """Return the latest quote price for `symbol`.
 
-        Args:
-            symbol: e.g., "XRP/USD".
-            side: "ASK" or "BID".
+        Parameters
+        ----------
+        symbol : str
+            e.g., "XRP/USD".
+        side : {"ASK", "BID"}, default "ASK"
+            Which side of the quote to return.
 
-        Returns:
+        Returns
+        -------
+        float
             Latest ask/bid price.
+
+        Raises
+        ------
+        KeyError
+            If the symbol is not present in the latest quote response.
         """
         req = CryptoLatestQuoteRequest(symbol_or_symbols=[symbol])
         latest = self.hist_client.get_crypto_latest_quote(req)
@@ -259,16 +465,27 @@ class TradingBot:
         timeframe: TimeFrame,
         days_back: int,
     ) -> pd.DataFrame:
-        """
-        Fetch historical bars.
+        """Fetch historical bars for `symbol` from Alpaca’s crypto data API.
 
-        Args:
-            symbol: Symbol like "XRP/USD".
-            timeframe: Alpaca TimeFrame.
-            days_back: How many days back.
+        Parameters
+        ----------
+        symbol : str
+            Trading symbol, e.g. "XRP/USD".
+        timeframe : TimeFrame
+            Target bar timeframe (e.g., 3‑minute).
+        days_back : int
+            Days to look back from `now` (in `self.cfg.timezone`).
 
-        Returns:
-            DataFrame indexed by timestamp.
+        Returns
+        -------
+        pandas.DataFrame
+            Indexed by `timestamp` with OHLCV columns (and any vendor extras).
+            MultiIndex responses are normalized to a DatetimeIndex.
+
+        Notes
+        -----
+        This function is used both to prime the historical buffer at startup and
+        as a utility in backtests/scripts.
         """
         now = datetime.now(ZoneInfo(self.cfg.timezone))
         req = CryptoBarsRequest(
@@ -294,8 +511,30 @@ class TradingBot:
         atr_period: int,
         rsi_period: int,
     ) -> pd.DataFrame:
-        """
-        Add SMA, ATR, RSI columns to OHLCV data.
+        """Compute SMA/ATR/RSI indicators on a copy of `df`.
+
+        Parameters
+        ----------
+        df : pandas.DataFrame
+            OHLCV table; must include 'high', 'low', 'close'.
+        sma_periods : list[int]
+            Rolling windows for SMAs; columns will be named `SMA_<period>`.
+        atr_period : int
+            ATR rolling window.
+        rsi_period : int
+            RSI rolling window.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Copy of `df` with added columns: `SMA_<p>` for each period,
+            `ATR`, and `RSI`.
+
+        Notes
+        -----
+        - This is a pure function (no side‑effects) and is shared with the backtester.
+        - ATR is the rolling mean of true range; RSI uses simple rolling means of
+          gains/losses for parity with the legacy implementation.
         """
         d = df.copy()
         # SMAs
@@ -319,51 +558,147 @@ class TradingBot:
 
     # ---------- Logging ----------
 
-    def log_trade(self, action: str, symbol: str, price: float, quantity: float, stop_loss: Optional[float] = None) -> None:
-        """Append a trade event to trade_log_df and persist."""
-        new_row = {
-            "timestamp": datetime.now(UTC),
+    def log_trade(self, action: str, symbol: str, price: float, quantity: float, stop_loss: float | None = None) -> None:
+        """Record a trade event to JSON logs, Parquet analytics, and (optionally) CSV.
+
+        Writes
+        ------
+        - JSON: `event="trade_event"` with fields (action, symbol, price, quantity,
+          stop_loss, realized_equity, available_equity).
+        - Parquet: dataset `trades` under `analytics_uri`.
+        - CSV (if `enable_csv_logs=True`): appends to `trade_log_df` and persists
+          to `trade_log_path`.
+
+        Parameters
+        ----------
+        action : {"BUY", "SELL", "SELL_SL"}
+            Trade action.
+        symbol : str
+            Instrument symbol.
+        price : float
+            Limit price used for the order.
+        quantity : float
+            Notional quantity of the order.
+        stop_loss : float, optional
+            Trailing stop level associated with the position, if applicable.
+        """
+        ts = pd.Timestamp(datetime.now(UTC))
+        row = {
             "action": action,
             "symbol": symbol,
-            "price": price,
-            "quantity": quantity,
-            "stop_loss": stop_loss,
+            "price": float(price),
+            "quantity": float(quantity),
+            "stop_loss": (float(stop_loss) if stop_loss is not None else np.nan),
+            "realized_equity": float(getattr(self, "realized_equity", np.nan)),
+            "available_equity": float(getattr(self, "available_equity", np.nan)),
         }
-        #self.trade_log_df = pd.concat([self.trade_log_df, pd.DataFrame([new_row])], ignore_index=True)
-        #self.trade_log_df.loc[len(self.trade_log_df)] = new_row
-        self._append_row(self.trade_log_df, new_row)
-        self.trade_log_df.to_csv(self.cfg.trade_log_path, index=False)
+        LOG.info("trade_event", extra={"action": action, **row})
+        try:
+            self.sink.write("trades", row, ts.to_pydatetime())
+        except Exception as e:
+            LOG.error("parquet_write_error", extra={"dataset": "trades", "message": str(e)})
+        # keep your CSV behavior (so existing tests keep passing)
+        self._append_row(self.trade_log_df, {"timestamp": ts, **row})
+        if self.cfg.enable_csv_logs:
+            self.trade_log_df.to_csv(self.cfg.trade_log_path, index=False)
         print(f"[log] {action} {quantity} {symbol} @ {price} SL={stop_loss}")
 
-    def log_equity(self, equity_change: float, total_equity: float) -> None:
-        """Append an equity change event and persist."""
-        new_row = {"timestamp": datetime.now(UTC), "equity_change": equity_change, "total_equity": total_equity}
-        #self.equity_log_df = pd.concat([self.equity_log_df, pd.DataFrame([new_row])], ignore_index=True)
-        #self.equity_log_df.loc[len(self.equity_log_df)] = new_row
-        self._append_row(self.equity_log_df, new_row)
-        self.equity_log_df.to_csv(self.cfg.equity_log_path, index=False)
+    def log_equity(self, equity_change, total_equity):
+        """Record an equity snapshot to JSON logs, Parquet analytics, and CSV (opt).
+
+        Writes
+        ------
+        - JSON: `event="equity_snapshot"` with (equity_change, total_equity).
+        - Parquet: dataset `equity`.
+        - CSV (if enabled): appends to `equity_log_df` and persists to `equity_log_path`.
+
+        Parameters
+        ----------
+        equity_change : float
+            Realized PnL change from the last event (can be negative).
+        total_equity : float
+            Current account equity after applying realized PnL.
+        """
+        ts = pd.Timestamp(datetime.now(UTC))
+        row = {"equity_change": float(equity_change), "total_equity": float(total_equity)}
+        LOG.info("equity_snapshot", extra=row)
+        try:
+            self.sink.write("equity", row, ts.to_pydatetime())
+        except Exception as e:
+            LOG.error("parquet_write_error", extra={"dataset": "equity", "message": str(e)})
+        self._append_row(self.equity_log_df, {"timestamp": ts, **row})
+        if self.cfg.enable_csv_logs:
+            self.equity_log_df.to_csv(self.cfg.equity_log_path, index=False)
         print(f"[equity] Δ={equity_change}, total={total_equity}")
 
     def log_stoploss_change(self, stop_loss: float, symbol: str, quantity: float, cost: float, new_price: float) -> None:
-        """Append a stop-loss change and persist."""
-        new_row = {
-            "timestamp": datetime.now(UTC),
-            "stop_loss": stop_loss,
+        """Record a trailing stop update to JSON logs, Parquet, and CSV (opt).
+
+        Writes
+        ------
+        - JSON: `event="stop_trail_update"` with (symbol, quantity, cost, new_price, stop_loss).
+        - Parquet: dataset `stop_updates`.
+        - CSV (if enabled): appends to `stop_change_log_df` and persists.
+
+        Parameters
+        ----------
+        stop_loss : float
+            New trailing stop level.
+        symbol : str
+            Instrument symbol.
+        quantity : float
+            Position quantity the stop is protecting.
+        cost : float
+            Entry price (or cost basis) for the position.
+        new_price : float
+            Most recent observed price when the stop was updated.
+        """
+        ts = pd.Timestamp(datetime.now(UTC))
+        row = {
+            "stop_loss": float(stop_loss),
             "symbol": symbol,
-            "quantity": quantity,
-            "cost": cost,
-            "new_price": new_price,
+            "quantity": float(quantity),
+            "cost": float(cost),
+            "new_price": float(new_price),
         }
-        #self.stop_change_log_df = pd.concat([self.stop_change_log_df, pd.DataFrame([new_row])], ignore_index=True)
-        #self.stop_change_log_df.loc[len(self.stop_change_log_df)] = new_row
-        self._append_row(self.stop_change_log_df, new_row)
-        self.stop_change_log_df.to_csv(self.cfg.stop_change_log_path, index=False)
-        print(f"[stop] SL -> {stop_loss}")
+        LOG.info("stop_trail_update", extra=row)
+        try:
+            self.sink.write("stop_updates", row, ts.to_pydatetime())
+        except Exception as e:
+            LOG.error("parquet_write_error", extra={"dataset": "stop_updates", "message": str(e)})
+        self._append_row(self.stop_change_log_df, {"timestamp": ts, **row})
+        if self.cfg.enable_csv_logs:
+            self.stop_change_log_df.to_csv(self.cfg.stop_change_log_path, index=False)
+        print(f"[stop] SL Change -> {stop_loss}")
+        return self.stop_change_log_df
+        
 
     # ---------- Trading ----------
 
     def submit_limit(self, side: OrderSide, symbol: str, qty: float, limit_price: float):
-        """Submit a limit order."""
+        """Submit a GTC **LIMIT** order to Alpaca.
+
+        Parameters
+        ----------
+        side : OrderSide
+            BUY or SELL.
+        symbol : str
+            Instrument symbol.
+        qty : float
+            Order quantity (Alpaca accepts str/decimal internally; float is fine here).
+        limit_price : float
+            Limit price.
+
+        Returns
+        -------
+        Order
+            Alpaca order object on success.
+
+        Raises
+        ------
+        alpaca.common.exceptions.APIError
+            On API failure (surfaced by caller).
+        """
         req = LimitOrderRequest(
             symbol=symbol,
             qty=qty,
@@ -375,8 +710,23 @@ class TradingBot:
         return self.trade_client.submit_order(order_data=req)
 
     def live_trade(self, action: str, symbol: str, quantity: float, price: float):
-        """
-        Execute orders as LIMIT (mirrors your original).
+        """Convenience wrapper to place a LIMIT BUY/SELL with the given `price`.
+
+        Parameters
+        ----------
+        action : {"BUY", "SELL"}
+            Order side.
+        symbol : str
+            Instrument symbol.
+        quantity : float
+            Order quantity.
+        price : float
+            Limit price.
+
+        Returns
+        -------
+        Optional[Order]
+            Submitted order on success; `None` if an API error occurred.
         """
         try:
             if action.upper() == "BUY":
@@ -388,8 +738,28 @@ class TradingBot:
         return None
 
     async def trade_logic(self, data: pd.DataFrame) -> None:
-        """
-        SMA/ATR/RSI entry + trailing stop exit.
+        """Evaluate entry/exit and issue orders + logs for the latest bar.
+
+        Logic
+        -----
+        - **Entry** (no open position, no open orders):
+            SMA_short > SMA_medium > SMA_long **and** RSI > 50 ⇒
+            BUY with quantity = (account_equity × risk_percentage) / ask.
+            Initialize trailing stop at `ask − ATR × stop_multiplier`.
+        - **Manage** (have position, no open orders):
+            Trail stop to `close − ATR × stop_multiplier` if higher than current stop.
+            If current **bid ≤ stop**, SELL at bid and log realized PnL.
+
+        Side‑effects
+        ------------
+        - Emits JSON logs for decision points and outcomes.
+        - Writes Parquet rows for trades, equity snapshots, and stop updates.
+        - Optionally updates CSV logs (development/tests).
+
+        Parameters
+        ----------
+        data : pandas.DataFrame
+            Historical buffer including the most recent aggregated bar and indicators.
         """
         latest = data.iloc[-1]
         price_ask = self.get_current_price(self.cfg.symbol, side="ASK")
@@ -457,8 +827,28 @@ class TradingBot:
     # ---------- Streaming ----------
 
     async def _aggregate_bars(self, one_minute_bars: List) -> pd.DataFrame:
-        """
-        Aggregate N x 1-minute bars to a single bar DataFrame.
+        """Aggregate `bar_agg_minutes` 1‑minute bars into a single synthetic bar.
+
+        Parameters
+        ----------
+        one_minute_bars : list
+            Sequence of Alpaca bar objects having attributes:
+            `symbol, open, high, low, close, volume, trade_count, vwap, timestamp`.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Single‑row DataFrame indexed by `timestamp` with OHLCV, trade_count, vwap.
+
+        Notes
+        -----
+        The aggregator computes:
+        - open  : first bar’s open
+        - high  : max(high)
+        - low   : min(low)
+        - close : last bar’s close
+        - volume: sum(volume)
+        - vwap  : volume‑weighted average of sub‑bar vwap values when volume > 0
         """
         bar = {
             "symbol": one_minute_bars[0].symbol,
@@ -482,7 +872,18 @@ class TradingBot:
         return df
 
     async def _update_history(self, new_bar_df: pd.DataFrame) -> pd.DataFrame:
-        """Append new bar to history and recompute indicators."""
+        """Append a new aggregated bar and recompute indicators.
+
+        Parameters
+        ----------
+        new_bar_df : pandas.DataFrame
+            Single‑row DataFrame indexed by `timestamp` containing the aggregated bar.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Updated historical buffer (with indicators) including the appended bar.
+        """
         if self.historical_df is None:
             self.historical_df = new_bar_df
         else:
@@ -497,7 +898,21 @@ class TradingBot:
         return self.historical_df
 
     async def _stream(self) -> None:
-        """Run crypto and trade streams; aggregate 1-min bars and apply logic."""
+        """Subscribe to live bars and trade updates, aggregate, and trade.
+
+        Streaming Model
+        ---------------
+        - Subscribes to 1‑minute crypto bars for `self.cfg.symbol`.
+        - Buffers bars until `bar_agg_minutes` are collected; then aggregates and
+          re‑runs `trade_logic`.
+        - Runs both Alpaca stream clients in background threads to sidestep nested
+          event loop constraints.
+        - On shutdown, stops both streams gracefully.
+
+        Error Handling
+        --------------
+        Any exceptions raised by stream `.run()` are surfaced and cause shutdown.
+        """
         assert self.crypto_stream is not None and self.trade_stream is not None
 
         live_buffer = []
@@ -548,7 +963,20 @@ class TradingBot:
     # ---------- Orchestration ----------
 
     async def run(self) -> None:
-        """Start the bot: prime history, then stream and trade."""
+        """Prime history/indicators, then start streaming and trading.
+
+        Steps
+        -----
+        1) Instantiate stream clients.
+        2) Fetch `history_days_back` of bars with `history_timeframe` and compute indicators.
+        3) Enter streaming loop (`_stream`) that aggregates bars and invokes `trade_logic`.
+        4) On exit/interrupt, persist CSV logs (if enabled) and stop streams.
+
+        Notes
+        -----
+        - Parquet analytics are written incrementally during trading events.
+        - JSON logs are continuously emitted to stdout for platform aggregation.
+        """
         print("____ Beginning Trading Program ____")
         self.crypto_stream = CryptoDataStream(self.api_key, self.api_secret)
         self.trade_stream = TradingStream(self.api_key, self.api_secret, paper=self.cfg.paper, url_override=self.cfg.trade_api_wss)

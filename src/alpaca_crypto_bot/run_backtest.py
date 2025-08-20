@@ -11,7 +11,13 @@ from alpaca_crypto_bot.trading_bot import TradingBot, TradingBotConfig
 import pandas as pd
 
 # Get historical bars (or load from CSV)
-cfg_live = TradingBotConfig(symbol="XRP/USD")
+#cfg_live = TradingBotConfig(symbol="XRP/USD")
+cfg_live = TradingBotConfig(
+    symbol="XRP/USD",
+    log_level="INFO",
+    analytics_uri="./analytics",
+    enable_csv_logs=False,   # keep True if your tests expect CSVs
+)
 bot = TradingBot(config=cfg_live)
 df = bot.get_historical_bars(cfg_live.symbol, cfg_live.history_timeframe, days_back=365)
 
@@ -22,6 +28,7 @@ bt_cfg = BacktestConfig(
     rsi_period=14,
     stop_multiplier=15.0,
     risk_percentage=0.8,         # dynamic sizing: 80% of equity per trade
+    analytics_uri="./analytics",  # or "s3://my-bucket/alpaca"
     # fixed_trade_size_usd=500.0, # OR fixed sizing (comment risk_percentage)
 )
 

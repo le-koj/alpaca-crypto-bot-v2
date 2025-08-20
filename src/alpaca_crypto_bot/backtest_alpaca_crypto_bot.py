@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any, Tuple
+from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
@@ -14,6 +15,8 @@ import pandas as pd
 #       __init__.py -> exports TradingBot, TradingBotConfig
 #       trading_bot.py
 from alpaca_crypto_bot import TradingBot
+from alpaca_crypto_bot.parquet_sink import ParquetSink
+from alpaca_crypto_bot.logging_setup import LOG
 
 
 # ---------- Configs & Results ----------
@@ -39,6 +42,9 @@ class BacktestConfig:
     risk_percentage: Optional[float] = None
     fixed_trade_size_usd: Optional[float] = None
     require_rsi: bool = True
+    
+    # Optional analytics target (reuse live bot style); default is local folder
+    analytics_uri: str = "./analytics"
 
     def validate(self) -> None:
         using = sum(x is not None for x in (self.risk_percentage, self.fixed_trade_size_usd))
@@ -49,7 +55,8 @@ class BacktestConfig:
         if self.risk_percentage is not None and not (0.0 < self.risk_percentage <= 1.0):
             raise ValueError("risk_percentage must be in (0, 1].")
         if self.fixed_trade_size_usd is not None and self.fixed_trade_size_usd <= 0:
-            raise ValueError("fixed_trade_size_usd must be > 0.")
+            raise ValueError("fixed_trade_size_usd must be > 0.")    
+    
 
 
 @dataclass
@@ -119,6 +126,17 @@ class Backtester:
         # Logs (collect first, then build DataFrames at the end to avoid concat warnings)
         self._trades: List[Dict[str, Any]] = []      # action, timestamp, price, quantity, stop, equity
         self._equity_curve: List[Tuple[pd.Timestamp, float]] = []
+        
+        self.sink = ParquetSink(base_uri=getattr(self.cfg, "analytics_uri", "./analytics"))
+        LOG.info("bt_startup", extra={
+            "sma_periods": self.cfg.sma_periods,
+            "atr_period": self.cfg.atr_period,
+            "rsi_period": self.cfg.rsi_period,
+            "stop_multiplier": self.cfg.stop_multiplier,
+            "sizing": ("risk_pct" if self.cfg.risk_percentage is not None else "fixed"),
+            "initial_equity": self.initial_equity,
+        })
+
 
     # ----- Risk sizing -----
 
@@ -148,20 +166,32 @@ class Backtester:
     # ----- Logging helpers -----
 
     def _log_trade(self, action: str, ts: pd.Timestamp, price: float, qty: float, stop: Optional[float]) -> None:
-        self._trades.append(
-            {
-                "action": action,
-                "timestamp": pd.to_datetime(ts),
-                "price": float(price),
-                "quantity": float(qty),
-                "stop": (float(stop) if stop is not None else np.nan),
-                "realized_equity": float(self.realized_equity),
-                "available_equity": float(self.available_equity),
-            }
-        )
+        rec = {
+            "action": action,
+            "timestamp": pd.to_datetime(ts),
+            "price": float(price),
+            "quantity": float(qty),
+            "stop": (float(stop) if stop is not None else np.nan),
+            "realized_equity": float(self.realized_equity),
+            "available_equity": float(self.available_equity),
+        }
+        LOG.info("bt_trade_event", extra={k: (float(v) if isinstance(v, (int, float)) else v)
+                                        for k, v in rec.items() if k != "timestamp"})
+        try:
+            self.sink.write("bt_trades", {k: v for k, v in rec.items() if k != "timestamp"},
+                            pd.to_datetime(ts).to_pydatetime())
+        except Exception as e:
+            LOG.error("parquet_write_error", extra={"dataset": "bt_trades", "message": str(e)})
+        self._trades.append(rec)
 
     def _log_equity_point(self, ts: pd.Timestamp) -> None:
         self._equity_curve.append((pd.to_datetime(ts), float(self.realized_equity)))
+        LOG.info("bt_equity_snapshot", extra={"equity": float(self.realized_equity)})
+        try:
+            self.sink.write("bt_equity", {"equity": float(self.realized_equity)},
+                            pd.to_datetime(ts).to_pydatetime())
+        except Exception as e:
+            LOG.error("parquet_write_error", extra={"dataset": "bt_equity", "message": str(e)})
 
     # ----- Backtest step -----
 
