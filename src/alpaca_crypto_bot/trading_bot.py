@@ -1014,8 +1014,8 @@ if __name__ == "__main__":
         paper=True,
         risk_percentage=0.001,
         stop_multiplier=15.0,
-        bar_agg_minutes=3,
-        history_timeframe=TimeFrame(amount=3, unit=TimeFrameUnit.Minute),
+        bar_agg_minutes=15,
+        history_timeframe=TimeFrame(amount=15, unit=TimeFrameUnit.Minute),
         history_days_back=365,
         logs_dir="./logs",
     )
