@@ -632,28 +632,38 @@ class TradingBot:
         print(f"[equity] Δ={equity_change}, total={total_equity}")
 
     def log_stoploss_change(self, stop_loss: float, symbol: str, quantity: float, cost: float, new_price: float) -> None:
-        """Record a trailing stop update to JSON logs, Parquet, and CSV (opt).
+        """Record a trailing stop update (live trading).
 
-        Writes
-        ------
-        - JSON: `event="stop_trail_update"` with (symbol, quantity, cost, new_price, stop_loss).
-        - Parquet: dataset `stop_updates`.
-        - CSV (if enabled): appends to `stop_change_log_df` and persists.
+        Emits a structured log and appends a Parquet row to the `stop_updates`
+        dataset whenever the active trailing stop for an open position is raised.
+        This is called after the stop is recomputed and found to be higher than
+        the last stored stop (i.e., the trail advanced).
 
-        Parameters
-        ----------
-        stop_loss : float
-            New trailing stop level.
-        symbol : str
-            Instrument symbol.
-        quantity : float
-            Position quantity the stop is protecting.
-        cost : float
-            Entry price (or cost basis) for the position.
-        new_price : float
-            Most recent observed price when the stop was updated.
+        Why log stop updates?
+            - For auditability (what moved the stop, when, and to what value).
+            - For performance analytics (e.g., how often the trail advanced, and by how much).
+            - For incident reviews (correlate with fills and price action).
+
+        Args:
+            stop_loss (float): The new trailing stop level (must be >= previous stop).
+            symbol (str): Trading symbol (e.g., "XRP/USD").
+            quantity (float): Position size protected by this stop at update time.
+            cost (float): Entry price (or cost basis) of the position.
+            new_price (float): Latest observed market price when the stop advanced.
+
+        Side Effects:
+            - Emits a structured INFO log: `stop_trail_update`.
+            - Writes one Parquet row into the `stop_updates` dataset (append-only).
+            - Optionally updates CSV (`stop_change_log_df`) if CSV logging is enabled.
+
+        Notes:
+            - Parquet persistence errors are logged and ignored; they never interrupt trading.
+            - The CSV path (`stop_change_log_path`) is mainly for local development or tests.
+
+        Example:
+            >>> self.log_stoploss_change(2.45, "XRP/USD", 150.0, 2.10, 2.60)
         """
-        ts = pd.Timestamp(datetime.now(UTC))
+        ts = datetime.now(UTC)
         row = {
             "stop_loss": float(stop_loss),
             "symbol": symbol,
@@ -661,16 +671,21 @@ class TradingBot:
             "cost": float(cost),
             "new_price": float(new_price),
         }
+
+        # Structured log for operators/observability backends
         LOG.info("stop_trail_update", extra=row)
+
+        # Append to Parquet analytics (append-only)
         try:
-            self.sink.write("stop_updates", row, ts.to_pydatetime())
+            self.sink.write("stop_updates", row, ts)
         except Exception as e:
             LOG.error("parquet_write_error", extra={"dataset": "stop_updates", "message": str(e)})
+
+        # Keep local CSV (useful for dev/tests)
         self._append_row(self.stop_change_log_df, {"timestamp": ts, **row})
         if self.cfg.enable_csv_logs:
             self.stop_change_log_df.to_csv(self.cfg.stop_change_log_path, index=False)
-        print(f"[stop] SL Change -> {stop_loss}")
-        return self.stop_change_log_df
+
         
 
     # ---------- Trading ----------
