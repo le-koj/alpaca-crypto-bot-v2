@@ -114,7 +114,7 @@ class TestBacktesterLogic(unittest.TestCase):
         Use a moderate stop multiplier to ensure the trail rises enough before the drop.
         """
         # 300 bars total, drop begins at 260 to a much lower level
-        df = build_ohlcv_series(n=300, add_drop_at=260, drop_to=1.50, step=0.002, spread=0.01)
+        df = build_ohlcv_series(n=362, add_drop_at=260, drop_to=1.50, step=0.002, spread=0.01)
         cfg = BacktestConfig(
             fixed_trade_size_usd=100.0,  # deterministic sizing
             stop_multiplier=5.0,         # moderate trail for test stability

@@ -1,4 +1,91 @@
-# backtest_alpaca_crypto_bot.py
+"""
+backtest_alpaca_crypto_bot.py
+=============================
+
+Backtesting engine for the Alpaca Crypto Trading Bot.
+
+This module implements a class-based backtester (`Backtester`) that
+simulates trades using the same **SMA/ATR/RSI crossover with trailing
+stop-loss strategy** defined in the live trading bot
+(:mod:`alpaca_crypto_bot.trading_bot`). By sharing indicator calculations
+directly with the live bot via :meth:`TradingBot.add_indicators`, the
+backtester ensures parity between simulated and production behavior.
+
+The backtester is designed to run on historical OHLCV data (bars) and
+produces structured outputs:
+
+* **Trade log** – A DataFrame of simulated BUY/SELL actions with
+  timestamps, prices, quantities, stops, and equity values.
+* **Equity curve** – A time series DataFrame showing realized equity
+  evolution throughout the test period.
+* **Summary metrics** – Aggregated statistics such as total return,
+  max drawdown, number of trades, win rate, and realized PnL.
+
+To facilitate production-quality experimentation and analytics, the
+backtester integrates:
+
+* **Structured logging** via :mod:`alpaca_crypto_bot.logging_setup.LOG`
+  for consistent, queryable log events.
+* **ParquetSink** for efficient persistence of trades, equity curves,
+  and metrics to Parquet format (optionally local disk or cloud
+  object storage).
+
+Typical Usage
+-------------
+
+.. code-block:: python
+
+    import pandas as pd
+    from alpaca_crypto_bot.trading_bot import TradingBot, TradingBotConfig
+    from alpaca_crypto_bot.backtest_alpaca_crypto_bot import Backtester, BacktestConfig
+
+    # 1. Fetch historical bars via the live TradingBot
+    cfg_live = TradingBotConfig(symbol="XRP/USD")
+    bot = TradingBot(config=cfg_live)
+    df = bot.get_historical_bars(cfg_live.symbol, cfg_live.history_timeframe, days_back=365)
+
+    # 2. Configure the backtester (choose ONE sizing method)
+    bt_cfg = BacktestConfig(
+        sma_periods=[20, 50, 200],
+        atr_period=14,
+        rsi_period=14,
+        stop_multiplier=15.0,
+        risk_percentage=0.10,       # risk 10% of equity per trade
+        # fixed_trade_size_usd=500.0,  # alternative sizing
+        require_rsi=True,
+        analytics_uri="./analytics"   # Parquet output location
+    )
+
+    # 3. Run the backtest
+    backtester = Backtester(data=df, initial_equity=1000.0, config=bt_cfg)
+    result = backtester.run()
+
+    # 4. Inspect results
+    print(result.summary)
+    print(result.trades.tail())
+    print(result.equity_curve.tail())
+
+Contents
+--------
+
+- :class:`BacktestConfig` – Parameterization of indicator periods, sizing
+  rules, and logging/analytics targets.
+- :class:`BacktestResult` – Container for backtest outputs
+  (trades, equity curve, summary metrics).
+- :class:`Position` – Lightweight representation of a single open trade.
+- :class:`Backtester` – Core engine that runs the simulation loop,
+  applies SMA/ATR/RSI logic, updates trailing stops, logs trades,
+  and generates metrics.
+
+Notes
+-----
+
+- The backtester assumes **one active position at a time** (no pyramiding).
+- Indicators are recalculated once at initialization (not updated per bar).
+- For production, logs and results can be written to Parquet for
+  downstream analytics pipelines.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -23,58 +110,239 @@ from alpaca_crypto_bot.logging_setup import LOG
 
 @dataclass
 class BacktestConfig:
-    """
-    Configuration for the SMA/ATR/RSI backtest.
+    """Configuration for running an SMA/ATR/RSI backtest.
+
+    This dataclass encapsulates all user-defined parameters required to
+    run a backtest using the :class:`Backtester`. It defines which indicators
+    to compute, how risk and position sizing are handled, and optional
+    filters (such as an RSI constraint). It ensures that backtests remain
+    reproducible and configurable without hard-coding parameters.
 
     Attributes:
-        sma_periods: Periods for moving averages [short, medium, long].
-        atr_period: Period for ATR.
-        rsi_period: Period for RSI.
-        stop_multiplier: ATR multiple for the trailing stop.
-        risk_percentage: If provided, position notional = equity * risk_percentage.
-        fixed_trade_size_usd: If provided (and risk_percentage is None), use a fixed notional.
-        require_rsi: If True, apply RSI>50 filter on entries.
+        sma_periods (List[int]):
+            Periods (window sizes) for calculating simple moving averages (SMAs).
+            The convention is ``[short, medium, long]`` where:
+                - Short SMA = fast trend filter
+                - Medium SMA = intermediate filter
+                - Long SMA = slow baseline trend filter
+            Default is ``[20, 50, 200]``.
+
+        atr_period (int):
+            Number of bars used to compute the Average True Range (ATR).
+            ATR is used for volatility-based stop placement. Default = ``14``.
+
+        rsi_period (int):
+            Number of bars used to compute the Relative Strength Index (RSI).
+            RSI is used as a momentum filter (optional). Default = ``14``.
+
+        stop_multiplier (float):
+            Multiplier applied to ATR when calculating the trailing stop level.
+            E.g., with ``stop_multiplier=15.0`` and ATR=0.05, stop = entry − 0.75.
+            Default = ``15.0``.
+
+        risk_percentage (Optional[float]):
+            If set, determines position sizing dynamically: 
+            position notional = ``realized_equity * risk_percentage``.
+            Must be in range ``(0, 1]``. Mutually exclusive with
+            ``fixed_trade_size_usd``.
+
+        fixed_trade_size_usd (Optional[float]):
+            If set, allocates a constant notional amount per trade in USD.
+            Must be positive. Mutually exclusive with ``risk_percentage``.
+
+        require_rsi (bool):
+            Whether to enforce an RSI filter on entries.
+            If ``True``, only enter if RSI > 50. Default = ``True``.
+
+        analytics_uri (str):
+            Target location for analytics artifacts (e.g., Parquet logs).
+            Can be a local folder path (default: ``"./analytics"``) or a
+            remote URI (e.g., S3 bucket path).
+
+    Methods:
+        validate():
+            Ensures the configuration is valid by checking that exactly
+            one sizing method is chosen (risk_percentage OR fixed_trade_size_usd),
+            and that all numeric values are within acceptable ranges.
+
+    Example:
+        >>> cfg = BacktestConfig(
+        ...     sma_periods=[10, 30, 100],
+        ...     atr_period=14,
+        ...     rsi_period=14,
+        ...     stop_multiplier=12.0,
+        ...     risk_percentage=0.05,      # risk 5% per trade
+        ...     require_rsi=True,
+        ...     analytics_uri="./bt_logs"
+        ... )
+        >>> cfg.validate()
     """
+
+    # Indicator configuration
     sma_periods: List[int] = field(default_factory=lambda: [20, 50, 200])
     atr_period: int = 14
     rsi_period: int = 14
+
+    # Risk management
     stop_multiplier: float = 15.0
     risk_percentage: Optional[float] = None
     fixed_trade_size_usd: Optional[float] = None
+
+    # Entry filter
     require_rsi: bool = True
-    
-    # Optional analytics target (reuse live bot style); default is local folder
+
+    # Analytics/logging
     analytics_uri: str = "./analytics"
 
     def validate(self) -> None:
+        """Validate the configuration settings.
+
+        Raises:
+            ValueError: If both sizing methods are set, or none are set.
+            ValueError: If ``risk_percentage`` is not in (0, 1].
+            ValueError: If ``fixed_trade_size_usd`` is not strictly positive.
+
+        Notes:
+            - Exactly one of ``risk_percentage`` or ``fixed_trade_size_usd``
+              must be provided.
+            - This method should be called before starting a backtest
+              to avoid runtime sizing errors.
+        """
+        # Ensure exactly one sizing method is chosen
         using = sum(x is not None for x in (self.risk_percentage, self.fixed_trade_size_usd))
         if using != 1:
             raise ValueError(
                 "Choose exactly one sizing method: set either `risk_percentage` or `fixed_trade_size_usd`."
             )
+
+        # Validate risk percentage
         if self.risk_percentage is not None and not (0.0 < self.risk_percentage <= 1.0):
             raise ValueError("risk_percentage must be in (0, 1].")
+
+        # Validate fixed trade size
         if self.fixed_trade_size_usd is not None and self.fixed_trade_size_usd <= 0:
             raise ValueError("fixed_trade_size_usd must be > 0.")    
-    
+
 
 
 @dataclass
 class BacktestResult:
-    """Container for backtest outputs."""
-    trades: pd.DataFrame                 # rows = fills (BUY/SELL)
-    equity_curve: pd.DataFrame           # columns: time, equity
-    summary: Dict[str, Any]              # metrics summary
+    """Container for backtest outputs.
+
+    This dataclass serves as a structured return type for the backtester.
+    It bundles all key artifacts of a completed backtest into one object,
+    making it easy to inspect trade history, analyze equity performance,
+    and review summary metrics.
+
+    Attributes:
+        trades (pd.DataFrame):
+            A tabular ledger of all simulated trade events during the
+            backtest. Each row typically represents a BUY (entry) or
+            SELL (exit) action, with columns such as:
+                - ``action`` (str): "BUY" or "SELL".
+                - ``timestamp`` (pd.Timestamp): Time of the trade.
+                - ``price`` (float): Execution price.
+                - ``quantity`` (float): Number of units traded.
+                - ``stop`` (float): Stop-loss value at trade time.
+                - ``realized_equity`` (float): Equity after realizing PnL.
+                - ``available_equity`` (float): Remaining deployable equity.
+
+        equity_curve (pd.DataFrame):
+            A time series of realized equity values across the simulation.
+            Typically indexed by timestamp, with a single column:
+                - ``equity`` (float): The account's realized equity at each bar.
+
+        summary (Dict[str, Any]):
+            High-level performance metrics summarizing the backtest, often
+            generated by :meth:`Backtester._summarize`. Keys usually include:
+                - ``initial_equity`` (float): Starting account equity.
+                - ``final_equity`` (float): Ending realized equity.
+                - ``return_pct`` (float): Total return percentage.
+                - ``max_drawdown_pct`` (float): Maximum drawdown as a fraction.
+                - ``num_trades`` (int): Count of completed exits.
+                - ``win_rate`` (float): Fraction of trades with positive PnL.
+                - ``total_realized_pnl`` (float): Aggregate PnL across trades.
+
+    Example:
+        >>> result = backtester.run()
+        >>> print(result.summary["final_equity"])
+        127.54
+        >>> print(result.trades.head())
+        >>> result.equity_curve.plot()
+
+    Notes:
+        - This container is immutable by convention; it should be treated
+          as the final record of a backtest run.
+        - Both ``trades`` and ``equity_curve`` can be exported to Parquet,
+          CSV, or visualized for reporting.
+    """
+
+    # Tabular ledger of all simulated trades (BUY/SELL fills).
+    trades: pd.DataFrame
+
+    # Time series of realized equity (indexed by timestamp).
+    equity_curve: pd.DataFrame
+
+    # Dictionary of summary performance metrics.
+    summary: Dict[str, Any]
+
 
 
 # ---------- Core Backtester ----------
 
 @dataclass
 class Position:
+    """Represents a single open trading position in the backtester.
+
+    This dataclass is a lightweight container that holds the essential
+    state of an active trade. It mirrors the minimum information needed
+    to evaluate trailing stops, calculate profit/loss (PnL), and manage
+    entries/exits consistently with the live trading bot.
+
+    Attributes:
+        entry_price (float):
+            The price at which the position was opened (fill price of BUY).
+            Used to calculate unrealized and realized PnL.
+
+        stop (float):
+            The active stop-loss level for this position. Initially set
+            when the trade is opened (e.g., ``entry_price − stop_multiplier × ATR``),
+            and updated over time as the trailing stop is raised.
+
+        quantity (float):
+            The number of units/contracts purchased. This is derived from
+            the notional allocation (either a percentage of equity or a
+            fixed trade size) divided by the entry price.
+
+        entry_timestamp (pd.Timestamp):
+            The exact timestamp when the trade was opened. Used for
+            backtest logging and to pair entries with exits.
+
+    Example:
+        >>> pos = Position(entry_price=2.15, stop=1.90, quantity=100.0,
+        ...                entry_timestamp=pd.Timestamp("2024-01-05 09:15:00", tz="UTC"))
+        >>> print(pos.entry_price, pos.stop)
+        2.15 1.90
+
+    Notes:
+        - The backtester assumes only **one active position at a time**,
+          so this class does not track multiple lots.
+        - The ``stop`` attribute should only move **upward** during the
+          life of a trade (trailing stop logic).
+    """
+
+    # Price at which the position was entered (used for PnL calc).
     entry_price: float
+
+    # Current stop-loss level protecting this position (may trail upward).
     stop: float
+
+    # Quantity of the asset held in this position.
     quantity: float
+
+    # Timestamp when the position was opened.
     entry_timestamp: pd.Timestamp
+
 
 
 class Backtester:
@@ -82,32 +350,80 @@ class Backtester:
     Class-based backtester that mirrors the live bot's SMA/ATR/RSI logic
     with an ATR-based trailing stop.
 
-    It uses `TradingBot.add_indicators` so indicator math is identical to production.
+    The backtester ensures that historical simulations produce results
+    consistent with live trading by reusing the same indicator calculations
+    (via :meth:`TradingBot.add_indicators`) and the same entry/exit rules.
     """
 
     def __init__(self, data: pd.DataFrame, initial_equity: float, config: BacktestConfig) -> None:
-        """
+        """Initialize the backtest engine.
+
+        Sets up all runtime state (data, equity tracking, logging sink)
+        and validates that the input dataset meets the minimum requirements.
+
         Args:
-            data: Historical OHLCV DataFrame indexed by timestamp, with columns:
-                  ['open','high','low','close','volume', ...]. Indicators will be added if missing.
-            initial_equity: Starting equity for the backtest (realized).
-            config: BacktestConfig with indicator & risk parameters.
+            data (pd.DataFrame):
+                Historical OHLCV dataset indexed by a ``DatetimeIndex``.
+                Must include the following columns at minimum:
+                  - ``open`` (float): Opening price of each bar.
+                  - ``high`` (float): High price of each bar.
+                  - ``low`` (float): Low price of each bar.
+                  - ``close`` (float): Closing price of each bar.
+                  - ``volume`` (float, optional): Trade volume per bar.
+                Indicators (SMA, ATR, RSI) will be added automatically if
+                missing, ensuring parity with the live bot.
+
+            initial_equity (float):
+                Starting realized account equity for the backtest.
+                Used to seed both ``realized_equity`` (PnL-adjusted balance)
+                and ``available_equity`` (deployable capital after reserving
+                notional for open trades).
+
+            config (BacktestConfig):
+                User-supplied configuration controlling indicator parameters,
+                stop-loss rules, position sizing, and analytics output.
+
+        Raises:
+            ValueError:
+                If ``data`` is not indexed by a ``DatetimeIndex``.
+            ValueError:
+                If any of the required OHLC columns are missing.
+
+        Side Effects:
+            - A :class:`ParquetSink` is instantiated for analytics/logging,
+              using ``config.analytics_uri`` as the base storage location.
+            - A startup log entry is emitted via ``LOG.info`` summarizing
+              the chosen parameters (SMA periods, ATR, RSI, stop multiplier,
+              sizing method, and initial equity).
+
+        Notes:
+            - All mutable runtime state is initialized here:
+                - ``realized_equity``: Equity after PnL is realized.
+                - ``available_equity``: Equity available for new positions
+                  (reduced when a position is entered).
+                - ``position``: Active :class:`Position` (or ``None``).
+                - ``_trades``: Internal ledger of executed trades (dicts).
+                - ``_equity_curve``: Snapshots of equity over time.
+            - The constructor operates on a **copy** of ``data`` to prevent
+              in-place mutation of caller-provided DataFrames.
         """
         self.cfg = config
         self.cfg.validate()
 
+        # Ensure data index is datetime-based
         if not isinstance(data.index, pd.DatetimeIndex):
             raise ValueError("`data` must be indexed by a DatetimeIndex.")
 
+        # Ensure all required OHLC columns are present
         needed_cols = {"open", "high", "low", "close"}
         if not needed_cols.issubset(set(data.columns)):
             missing = needed_cols - set(data.columns)
             raise ValueError(f"`data` missing required OHLC columns: {missing}")
 
-        # Work on a copy to avoid modifying caller's data
+        # Work on a copy to avoid modifying the caller's data in place
         self.data = data.copy()
 
-        # Ensure indicators exist (or compute them to match live bot)
+        # Add indicators if they are missing, ensuring consistency with live bot
         indicator_cols = [f"SMA_{p}" for p in self.cfg.sma_periods] + ["ATR", "RSI"]
         if not set(indicator_cols).issubset(self.data.columns):
             self.data = TradingBot.add_indicators(
@@ -117,25 +433,31 @@ class Backtester:
                 rsi_period=self.cfg.rsi_period,
             )
 
-        # Runtime state
+        # Runtime equity state
         self.initial_equity: float = float(initial_equity)
-        self.realized_equity: float = float(initial_equity)   # BACKTEST_EQUITY (realized)
-        self.available_equity: float = float(initial_equity)  # ADJUST_EQUITY (after reserving notional on BUY)
-        self.position: Optional[Position] = None
+        self.realized_equity: float = float(initial_equity)   # Realized balance
+        self.available_equity: float = float(initial_equity)  # Deployable after reserving notional
+        self.position: Optional[Position] = None              # Active trade position (None if flat)
 
-        # Logs (collect first, then build DataFrames at the end to avoid concat warnings)
-        self._trades: List[Dict[str, Any]] = []      # action, timestamp, price, quantity, stop, equity
-        self._equity_curve: List[Tuple[pd.Timestamp, float]] = []
-        
+        # Internal logs (lists → DataFrames at end of run to avoid concat warnings)
+        self._trades: List[Dict[str, Any]] = []               # List of trade dicts
+        self._equity_curve: List[Tuple[pd.Timestamp, float]] = []  # Equity snapshots
+
+        # Parquet sink for structured analytics/logging
         self.sink = ParquetSink(base_uri=getattr(self.cfg, "analytics_uri", "./analytics"))
-        LOG.info("bt_startup", extra={
-            "sma_periods": self.cfg.sma_periods,
-            "atr_period": self.cfg.atr_period,
-            "rsi_period": self.cfg.rsi_period,
-            "stop_multiplier": self.cfg.stop_multiplier,
-            "sizing": ("risk_pct" if self.cfg.risk_percentage is not None else "fixed"),
-            "initial_equity": self.initial_equity,
-        })
+
+        # Emit startup log summarizing configuration
+        LOG.info(
+            "bt_startup",
+            extra={
+                "sma_periods": self.cfg.sma_periods,
+                "atr_period": self.cfg.atr_period,
+                "rsi_period": self.cfg.rsi_period,
+                "stop_multiplier": self.cfg.stop_multiplier,
+                "sizing": ("risk_pct" if self.cfg.risk_percentage is not None else "fixed"),
+                "initial_equity": self.initial_equity,
+            },
+        )
 
 
     # ----- Risk sizing -----
@@ -311,6 +633,10 @@ class Backtester:
         This method captures the current realized equity at a given timestamp,
         appends it to the in-memory equity curve, and logs it for both
         monitoring (via structured logging) and offline analytics (via Parquet).
+        
+        Ensures at most one snapshot per bar by de-duplicating on the bar's
+        timestamp. This guards against accidental multiple calls within a
+        single step while preserving logging and Parquet persistence.
 
         The flow is:
           1. Convert the provided timestamp into a pandas‐aware datetime object.
@@ -340,22 +666,40 @@ class Backtester:
             # Logs: bt_equity_snapshot with {"equity": 10000.0}
             # Appends (Timestamp('2025-01-01 12:00:00+0000', tz='UTC'), 10000.0) to equity curve
         """
+        norm_ts = pd.to_datetime(ts)
+        
+        # --- De-dupe: only append if this bar hasn't been logged yet ---
+        if self._equity_curve and self._equity_curve[-1][0] == norm_ts:
+            # Still write logs/analytics for observability, but skip in-memory append
+            # Structured log for monitoring
+            LOG.info("bt_equity_snapshot_dupe", extra={"equity": float(self.realized_equity)})
+            try:
+                self.sink.write(
+                    "bt_equity",
+                    {"equity": float(self.realized_equity), "dupe": True},
+                    norm_ts.to_pydatetime(),
+                )
+            except Exception as e:
+                LOG.error("parquet_write_error", extra={"dataset": "bt_equity", "message": str(e)})
+            return
+        
+        # Normal path: append one point for this bar
         # Append equity snapshot in memory for later DataFrame construction
-        self._equity_curve.append((pd.to_datetime(ts), float(self.realized_equity)))
-
-        # Structured log for monitoring
+        self._equity_curve.append((norm_ts, float(self.realized_equity)))
         LOG.info("bt_equity_snapshot", extra={"equity": float(self.realized_equity)})
-
+        
         # Persist to Parquet analytics store (bt_equity dataset)
         try:
             self.sink.write(
                 "bt_equity",
                 {"equity": float(self.realized_equity)},
-                pd.to_datetime(ts).to_pydatetime(),  # ensure native datetime for Parquet
+                norm_ts.to_pydatetime(),
             )
         except Exception as e:
             # Do not crash the backtest; log the error for investigation
             LOG.error("parquet_write_error", extra={"dataset": "bt_equity", "message": str(e)})
+        
+
 
     # ----- Backtest step -----
 
@@ -514,10 +858,50 @@ class Backtester:
 
     @staticmethod
     def _max_drawdown(series: pd.Series) -> float:
-        """Max drawdown as a fraction (e.g., 0.25 = -25%)."""
+        """Compute the maximum drawdown of an equity curve.
+
+        The *maximum drawdown* is defined as the largest peak-to-trough
+        percentage decline observed in the provided time series.
+        It is a key risk metric in backtesting, as it quantifies the worst
+        observed loss from a historical peak before a new peak is achieved.
+
+        Args:
+            series (pd.Series):
+                Time-indexed series of portfolio equity (or cumulative returns).
+                Each value should represent the account equity at a given time.
+
+        Returns:
+            float:
+                The maximum drawdown expressed as a **negative fraction** of the
+                peak value. For example, ``-0.25`` corresponds to a 25% loss
+                from the highest equity point to the lowest subsequent trough.
+                Returns ``0.0`` if the series is empty.
+
+        Example:
+            >>> import pandas as pd
+            >>> import numpy as np
+            >>> values = pd.Series([100, 120, 115, 130, 90, 110])
+            >>> Backtester._max_drawdown(values)
+            -0.3076923076923077  # ≈ -30.7% maximum drawdown
+
+        Notes:
+            - The calculation uses a rolling cumulative maximum to track
+              the highest equity value seen so far.
+            - The drawdown series is computed as:
+              ``drawdown[t] = (equity[t] - cumulative_max[t]) / cumulative_max[t]``.
+            - The minimum value of this drawdown series represents the
+              maximum drawdown over the entire backtest period.
+        """
+        # Compute the running maximum of the equity curve at each time step.
         roll_max = series.cummax()
+
+        # Drawdown = (current equity − running max) / running max.
+        # This produces a negative fraction (e.g., −0.25 = 25% decline).
         dd = (series - roll_max) / roll_max.replace(0, np.nan)
+
+        # Return the worst drawdown observed, or 0.0 if the series is empty.
         return float(dd.min()) if len(dd) else 0.0
+
 
     def _summarize(self, trades: pd.DataFrame, equity: pd.DataFrame) -> Dict[str, Any]:
         """Compute headline performance metrics for the backtest.
