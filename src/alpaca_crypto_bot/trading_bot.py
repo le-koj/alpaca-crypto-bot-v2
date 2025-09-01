@@ -186,11 +186,56 @@ class TradingBotConfig:
     log_level: str = "INFO"
 
     def __post_init__(self) -> None:
-        """Create log directory and resolve CSV output paths."""
+        """Post-initialization hook for `TradingBotConfig`.
+
+        This method is automatically called after the dataclass has been
+        instantiated. It ensures that the logging directory exists and sets up
+        default file paths for storing CSV logs (trades, stop-loss changes, and
+        equity snapshots).
+
+        Behavior
+        --------
+        - Creates the directory defined in ``self.logs_dir`` if it does not exist.
+        - Populates the following attributes with absolute file paths:
+            * ``trade_log_path``: Path to the CSV file where executed trades
+              (BUY/SELL actions) are recorded.
+            * ``stop_change_log_path``: Path to the CSV file where trailing
+              stop-loss updates are stored.
+            * ``equity_log_path``: Path to the CSV file where realized equity
+              and PnL snapshots are persisted.
+
+        Raises
+        ------
+        OSError
+            If the directory cannot be created (e.g., due to permission issues).
+
+        Example
+        -------
+        >>> cfg = TradingBotConfig(logs_dir="./logs")
+        >>> cfg.trade_log_path
+        './logs/live_trade_log.csv'
+        >>> cfg.stop_change_log_path
+        './logs/live_stoploss_change_log.csv'
+        >>> cfg.equity_log_path
+        './logs/live_equity_log.csv'
+
+        Notes
+        -----
+        - This hook overrides the default `field(init=False)` values with
+          computed file paths that depend on ``logs_dir``.
+        - Ensures the target directory is present before writing logs, which
+          prevents runtime errors when persisting CSV or Parquet files.
+        """
+        # Create the logs directory if it does not already exist.
+        # `exist_ok=True` prevents errors if the directory is already there.
         os.makedirs(self.logs_dir, exist_ok=True)
+
+        # Define CSV file paths relative to the logging directory.
+        # These are set after initialization because they depend on `logs_dir`.
         self.trade_log_path = os.path.join(self.logs_dir, "live_trade_log.csv")
         self.stop_change_log_path = os.path.join(self.logs_dir, "live_stoploss_change_log.csv")
         self.equity_log_path = os.path.join(self.logs_dir, "live_equity_log.csv")
+
 
 
 class TradingBot:
@@ -414,21 +459,113 @@ class TradingBot:
     # ---------- Account & Orders ----------
 
     def get_all_positions(self):
-        """Return all open positions via Alpaca Trading API."""
+        """Retrieve all currently open positions from the Alpaca Trading API.
+
+        This method queries the connected Alpaca trading account for all
+        active (open) crypto positions. A position represents an amount of a
+        cryptocurrency currently held in the account.
+
+        Returns
+        -------
+        list
+            A list of position objects (dict-like) returned by the
+            :class:`alpaca.trading.client.TradingClient`. If no positions
+            are open, an empty list is returned.
+
+        Raises
+        ------
+        alpaca.common.exceptions.APIError
+            If the request to the Alpaca API fails due to authentication
+            issues, rate limiting, or server errors.
+
+        Example
+        -------
+        >>> positions = bot.get_all_positions()
+        >>> for p in positions:
+        ...     print(p.symbol, p.qty)
+        """
+        # Calls Alpaca's trading API to fetch all open positions
         return self.trade_client.get_all_positions()
 
     def close_all_positions(self):
-        """Close all open positions and cancel any outstanding orders."""
+        """Close all currently open positions and cancel outstanding orders.
+
+        This method sends a request to the Alpaca Trading API to:
+        1. Close every open crypto position in the account.
+        2. Cancel any outstanding (open) orders.
+
+        Returns
+        -------
+        list
+            A list of order objects representing the closing trades submitted
+            to exit all open positions.
+
+        Raises
+        ------
+        alpaca.common.exceptions.APIError
+            If the API rejects the close positions request.
+
+        Example
+        -------
+        >>> closed_orders = bot.close_all_positions()
+        >>> print(f"Closed {len(closed_orders)} positions")
+        """
+        # Request Alpaca to close all open positions and cancel all orders.
         return self.trade_client.close_all_positions(cancel_orders=True)
 
     def get_all_open_orders(self):
-        """Return all open orders (status=OPEN) via Alpaca Trading API."""
+        """Retrieve all currently open orders from the Alpaca Trading API.
+
+        This method queries for active (unfilled) orders, allowing the bot to
+        check whether there are existing pending trades before submitting new ones.
+
+        Returns
+        -------
+        list
+            A list of :class:`alpaca.trading.models.Order` objects representing
+            currently open orders. Returns an empty list if none exist.
+
+        Raises
+        ------
+        alpaca.common.exceptions.APIError
+            If the API request fails.
+
+        Example
+        -------
+        >>> open_orders = bot.get_all_open_orders()
+        >>> for order in open_orders:
+        ...     print(order.symbol, order.qty, order.status)
+        """
+        # Only request orders with status=OPEN
         params = GetOrdersRequest(status=QueryOrderStatus.OPEN)
         return self.trade_client.get_orders(params)
 
     def get_account_equity(self) -> float:
-        """Fetch current account equity as a float (USD)."""
+        """Fetch the current account equity from the Alpaca Trading API.
+
+        Queries the trading account for its current total equity (account value).
+        This represents the **realized account balance** including both cash
+        and the market value of open positions.
+
+        Returns
+        -------
+        float
+            The total equity (in USD) of the paper/live account, depending
+            on the ``paper`` flag in the bot’s configuration.
+
+        Raises
+        ------
+        alpaca.common.exceptions.APIError
+            If the API request fails or authentication is invalid.
+
+        Example
+        -------
+        >>> equity = bot.get_account_equity()
+        >>> print(f"Current equity: ${equity:,.2f}")
+        """
+        # Request account info object from Alpaca Trading API
         account = self.trade_client.get_account()
+        # Extract equity as a float (string -> float conversion required)
         return float(account.equity)
 
     # ---------- Market Data ----------
