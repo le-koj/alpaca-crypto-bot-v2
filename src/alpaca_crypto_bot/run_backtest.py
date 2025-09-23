@@ -35,6 +35,6 @@ bt_cfg = BacktestConfig(
 bt = Backtester(data=df, initial_equity=100.0, config=bt_cfg)
 result = bt.run()
 
-print(result.summary)
+print(f'\n----- SUMMARY -----\n{result.summary}\n')
 print(result.trades.tail())
 print(result.equity_curve.tail())
