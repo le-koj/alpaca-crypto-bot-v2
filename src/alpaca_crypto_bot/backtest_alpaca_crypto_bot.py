@@ -91,6 +91,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any, Tuple
 from datetime import datetime, timezone
+import os
 
 import numpy as np
 import pandas as pd
@@ -102,7 +103,7 @@ import pandas as pd
 #       __init__.py -> exports TradingBot, TradingBotConfig
 #       trading_bot.py
 from alpaca_crypto_bot import TradingBot
-from alpaca_crypto_bot.parquet_sink import ParquetSink
+from alpaca_crypto_bot.parquet_sink import BufferedParquetSink, BufferedParquetSinkConfig
 from alpaca_crypto_bot.logging_setup import LOG
 
 
@@ -443,8 +444,22 @@ class Backtester:
         self._trades: List[Dict[str, Any]] = []               # List of trade dicts
         self._equity_curve: List[Tuple[pd.Timestamp, float]] = []  # Equity snapshots
 
-        # Parquet sink for structured analytics/logging
-        self.sink = ParquetSink(base_uri=getattr(self.cfg, "analytics_uri", "./analytics"))
+        # Buffered Parquet sink for backtest analytics
+        self.sink = BufferedParquetSink(
+                BufferedParquetSinkConfig(
+                    base_uri=self.cfg.analytics_uri,
+                    make_dirs=True,
+                    partition_by_hour=False,
+                    compression=os.getenv("PARQUET_COMPRESSION", "zstd"),
+                    flush_every_n=int(os.getenv("PARQUET_FLUSH_EVERY_N", "500")),
+                    flush_every_seconds=int(os.getenv("PARQUET_FLUSH_EVERY_SECONDS", "3600")),
+                    max_buffer_bytes=int(os.getenv("PARQUET_MAX_BUFFER_BYTES", str(8 * 1024 * 1024))),
+                    retries=int(os.getenv("PARQUET_RETRIES", "3")),
+                    backoff_seconds=float(os.getenv("PARQUET_BACKOFF_SECONDS", "0.75")),
+                    start_background_flusher=True,
+                )
+            )
+        LOG.info("bt_parquet_sink_ready", extra={"base_uri": os.getenv("ANALYTICS_URI", "./analytics")})
 
         # Emit startup log summarizing configuration
         LOG.info(
@@ -850,6 +865,13 @@ class Backtester:
         trades_df = pd.DataFrame(self._trades)
         eq_df = pd.DataFrame(self._equity_curve, columns=["timestamp", "equity"]).set_index("timestamp")
         summary = self._summarize(trades_df, eq_df)
+        
+        try:
+            # Ensure buffered records are on disk before returning
+            self.sink.close()
+            LOG.info("bt_parquet_sink_closed")
+        except Exception as e:
+            LOG.error("bt_parquet_close_error", extra={"message": str(e)})
 
         return BacktestResult(trades=trades_df, equity_curve=eq_df, summary=summary)
 

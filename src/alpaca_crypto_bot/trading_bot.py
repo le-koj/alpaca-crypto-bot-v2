@@ -79,7 +79,8 @@ from alpaca.trading.enums import (
 from alpaca.common.exceptions import APIError
 
 from alpaca_crypto_bot.logging_setup import LOG, get_logger
-from alpaca_crypto_bot.parquet_sink import ParquetSink
+#from alpaca_crypto_bot.parquet_sink import ParquetSink
+from alpaca_crypto_bot.parquet_sink import BufferedParquetSink, BufferedParquetSinkConfig
 
 
 @dataclass
@@ -167,7 +168,7 @@ class TradingBotConfig:
     history_timeframe: TimeFrame = TimeFrame(amount=15, unit=TimeFrameUnit.Minute)  # matches your 3-min aggregation
 
     # Streaming aggregation of 1-min bars to N-minute bars
-    bar_agg_minutes: int = 3  # keep as in your code (previously 15 in docstring)
+    bar_agg_minutes: int = int(os.getenv("BAR_GROUP_MINUTES", "3"))  # keep as in your code (previously 15 in docstring)
 
     # API endpoints (override if needed)
     trade_api_url: str = "https://paper-api.alpaca.markets"
@@ -299,7 +300,23 @@ class TradingBot:
         
         # Initialize logger and sink
         get_logger().setLevel(getattr(logging, self.cfg.log_level.upper(), logging.INFO))
-        self.sink = ParquetSink(self.cfg.analytics_uri)
+        # Create Parquet sink (buffered)
+        self.sink = BufferedParquetSink(
+            BufferedParquetSinkConfig(
+                base_uri=self.cfg.analytics_uri,
+                make_dirs=True,
+                partition_by_hour=False,         # set True if high event-rate
+                compression=os.getenv("PARQUET_COMPRESSION", "zstd"),
+                flush_every_n=int(os.getenv("PARQUET_FLUSH_EVERY_N", "500")),
+                flush_every_seconds=int(os.getenv("PARQUET_FLUSH_EVERY_SECONDS", "3600")),
+                max_buffer_bytes=int(os.getenv("PARQUET_MAX_BUFFER_BYTES", str(8 * 1024 * 1024))),
+                retries=int(os.getenv("PARQUET_RETRIES", "3")),
+                backoff_seconds=float(os.getenv("PARQUET_BACKOFF_SECONDS", "0.75")),
+                start_background_flusher=True,
+            )
+        )
+        LOG.info("parquet_sink_ready", extra={"base_uri": self.cfg.analytics_uri})
+        
         LOG.info("startup", extra={
             "symbol": getattr(self.cfg, "symbol", "UNKNOWN"),
             "paper": getattr(self.cfg, "paper", True),
@@ -721,6 +738,7 @@ class TradingBot:
         """
         ts = pd.Timestamp(datetime.now(UTC))
         row = {
+            "timestamp": ts,
             "action": action,
             "symbol": symbol,
             "price": float(price),
@@ -730,10 +748,21 @@ class TradingBot:
             "available_equity": float(getattr(self, "available_equity", np.nan)),
         }
         LOG.info("trade_event", extra={"action": action, **row})
+        
+        # Parquet (buffered) analytics
         try:
-            self.sink.write("trades", row, ts.to_pydatetime())
+            self.sink.write(
+                "trades",
+                {
+                    "action": action, "symbol": symbol,
+                    "price": float(price), "quantity": float(quantity),
+                    "stop_loss": (float(stop_loss) if stop_loss is not None else None),
+                },
+                ts.to_pydatetime(),
+            )
         except Exception as e:
             LOG.error("parquet_write_error", extra={"dataset": "trades", "message": str(e)})
+            
         # keep your CSV behavior (so existing tests keep passing)
         self._append_row(self.trade_log_df, {"timestamp": ts, **row})
         if self.cfg.enable_csv_logs:
@@ -760,7 +789,11 @@ class TradingBot:
         row = {"equity_change": float(equity_change), "total_equity": float(total_equity)}
         LOG.info("equity_snapshot", extra=row)
         try:
-            self.sink.write("equity", row, ts.to_pydatetime())
+            self.sink.write(
+                "equity",
+                {"equity_change": float(equity_change), "total_equity": float(total_equity)},
+                ts.to_pydatetime(),
+            )
         except Exception as e:
             LOG.error("parquet_write_error", extra={"dataset": "equity", "message": str(e)})
         self._append_row(self.equity_log_df, {"timestamp": ts, **row})
@@ -800,7 +833,7 @@ class TradingBot:
         Example:
             >>> self.log_stoploss_change(2.45, "XRP/USD", 150.0, 2.10, 2.60)
         """
-        ts = datetime.now(UTC)
+        ts = pd.Timestamp(datetime.now(UTC))
         row = {
             "stop_loss": float(stop_loss),
             "symbol": symbol,
@@ -814,7 +847,15 @@ class TradingBot:
 
         # Append to Parquet analytics (append-only)
         try:
-            self.sink.write("stop_updates", row, ts)
+            self.sink.write(
+                "stop_updates",
+                {
+                    "stop_loss": float(stop_loss), "symbol": symbol,
+                    "quantity": float(quantity), "cost": float(cost),
+                    "new_price": float(new_price),
+                },
+                ts.to_pydatetime(),
+            )
         except Exception as e:
             LOG.error("parquet_write_error", extra={"dataset": "stop_updates", "message": str(e)})
 
@@ -1149,13 +1190,20 @@ class TradingBot:
         try:
             await self._stream()
         except KeyboardInterrupt:
-            print("[run] Interrupted by user.")
+            LOG.warning("shutdown_requested")
         finally:
             # persist logs
-            self.trade_log_df.to_csv(self.cfg.trade_log_path, index=False)
-            self.stop_change_log_df.to_csv(self.cfg.stop_change_log_path, index=False)
-            self.equity_log_df.to_csv(self.cfg.equity_log_path, index=False)
-            print("[run] Logs saved. Stream stopped.")
+            if self.cfg.enable_csv_logs:
+                self.trade_log_df.to_csv(self.cfg.trade_log_path, index=False)
+                self.stop_change_log_df.to_csv(self.cfg.stop_change_log_path, index=False)
+                self.equity_log_df.to_csv(self.cfg.equity_log_path, index=False)
+                LOG.info("[run] Logs saved to csv. Stream stopped.")
+            try:
+                # Flush Parquet sink buffers on shutdown
+                self.sink.close()   # <— flush any remaining buffers
+                LOG.info("parquet_sink_closed")
+            except Exception as e:
+                LOG.error("parquet_close_error", extra={"message": str(e)})
 
 
 if __name__ == "__main__":
@@ -1170,6 +1218,7 @@ if __name__ == "__main__":
         history_timeframe=TimeFrame(amount=15, unit=TimeFrameUnit.Minute),
         history_days_back=365,
         logs_dir="./logs",
+        analytics_uri=os.getenv("LOCAL_ANALYTICS_URI")
     )
 
     bot = TradingBot(config=cfg)

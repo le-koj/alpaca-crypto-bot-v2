@@ -5,6 +5,7 @@ import os
 import sys
 from datetime import datetime, timezone
 from typing import Any, Dict
+from logging.handlers import TimedRotatingFileHandler
 
 APP = "alpaca-crypto-bot"
 ENV = os.getenv("ENV", "dev")
@@ -145,5 +146,56 @@ def get_logger(name: str = "bot", level: int = logging.INFO) -> logging.Logger:
     return logger
 
 
+def add_optional_file_handler(
+    logger: logging.Logger,
+    path: str,
+    when: str = "midnight",
+    interval: int = 1,
+    backup_count: int = 7,
+    level: int = logging.INFO,
+):
+    """
+    Attach a JSON file handler that rotates on a schedule.
+
+    Args:
+        logger: The logger returned by get_logger().
+        path: File path to write JSON lines (e.g., './logs/app.jsonl').
+        when: Rotation interval ('S','M','H','D','W0-6','midnight').
+        interval: Number of 'when' units between rotations.
+        backup_count: How many rotated files to keep (older are deleted).
+        level: Log level for this handler.
+
+    Notes:
+        - Creates parent directory if missing.
+        - Uses the same JsonFormatter as stdout.
+        - Safe to call multiple times; will not duplicate handlers for the same path.
+    """
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+
+    # prevent duplicate handlers for the same file
+    for h in logger.handlers:
+        if isinstance(h, TimedRotatingFileHandler) and getattr(h, "_apb_path", None) == path:
+            return
+
+    h = TimedRotatingFileHandler(
+        filename=path,
+        when=when,
+        interval=interval,
+        backupCount=backup_count,
+        encoding="utf-8",
+        utc=True,                # rotate by UTC boundaries (matches your JSON ts)
+        delay=True,              # open lazily on first emit
+    )
+    from .logging_setup import JsonFormatter  # reuse your structured formatter
+    h.setFormatter(JsonFormatter())
+    h.setLevel(level)
+    h._apb_path = path
+    logger.addHandler(h)
+
 # Pre-configured default logger for the application
 LOG = get_logger()
+
+# Enable file logging if LOG_FILE is set (dev-only by default)
+LOG_FILE = os.getenv("LOG_FILE")
+if LOG_FILE:
+    add_optional_file_handler(LOG, LOG_FILE)
