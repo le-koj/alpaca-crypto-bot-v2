@@ -52,6 +52,7 @@ from unittest import mock
 from types import SimpleNamespace
 from datetime import datetime, timedelta, UTC
 
+from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 import pandas as pd
 import numpy as np
 
@@ -237,6 +238,112 @@ class TestTradingBotDataAccess(unittest.TestCase):
         df = bot.get_historical_bars(bot.cfg.symbol, bot.cfg.history_timeframe, days_back=3)
         self.assertIsInstance(df.index, pd.DatetimeIndex)
         self.assertGreater(len(df), 0)
+
+    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_SECRET_KEY": "secret"})
+    @mock.patch(f"{TARGET}.CryptoHistoricalDataClient")
+    @mock.patch(f"{TARGET}.TradingClient")
+    def test_get_historical_bars_prints_df(self, m_trading_client, m_hist_client):
+        """Print the DataFrame returned by :meth:`TradingBot.get_historical_bars`.
+
+        Uses a mocked ``get_crypto_bars`` response (no live Alpaca call). Pass
+        ``-s`` to pytest so ``print`` output is visible.
+
+        Args:
+            m_trading_client: Mocked trading client class.
+            m_hist_client: Mocked historical client class.
+
+        Example:
+            Run with printed output::
+
+                pytest tests/test_alpaca_crypto_bot.py::TestTradingBotDataAccess::test_get_historical_bars_prints_df -v -s
+        """
+        bot = TradingBot(config=self.cfg)
+        bars_obj = SimpleNamespace(df=make_df(10))
+        bot.hist_client.get_crypto_bars.return_value = bars_obj
+
+        df = bot.get_historical_bars(
+            bot.cfg.symbol,
+            bot.cfg.history_timeframe,
+            days_back=3,
+        )
+
+        print("\n----- get_historical_bars() returned DataFrame -----")
+        print(f"shape: {df.shape}")
+        print(f"columns: {list(df.columns)}")
+        print(f"index dtype: {df.index.dtype}")
+        print(df.to_string())
+        print("----- end DataFrame -----\n")
+
+        self.assertIsInstance(df.index, pd.DatetimeIndex)
+        self.assertEqual(len(df), 10)
+        expected_cols = {"open", "high", "low", "close", "volume"}
+        self.assertTrue(expected_cols.issubset(df.columns))
+
+
+class TestTradingBotLiveData(unittest.TestCase):
+    """Live Alpaca data checks for historical bars.
+
+    These tests are skipped unless real Alpaca credentials are available in the
+    process environment.
+    """
+
+    def test_get_historical_bars_live_data(self):
+        """``get_historical_bars`` returns recent OHLCV bars from Alpaca."""
+        api_key = os.getenv("ALPACA_API_KEY")
+        api_secret = os.getenv("ALPACA_SECRET_KEY")
+        if not api_key or not api_secret:
+            self.skipTest(
+                "requires ALPACA_API_KEY and ALPACA_SECRET_KEY"
+            )
+
+        tmpdir = tempfile.mkdtemp()
+        cfg = TradingBotConfig(
+            symbol=os.getenv("ALPACA_LIVE_TEST_SYMBOL", "BTC/USD"),
+            logs_dir=tmpdir,
+            analytics_uri=os.path.join(tmpdir, "analytics"),
+            history_timeframe = TimeFrame(amount=1, unit=TimeFrameUnit.Day),
+            history_days_back=30,
+        )
+        clean_parquet_env = {
+            "PARQUET_FLUSH_EVERY_N": "500",
+            "PARQUET_FLUSH_EVERY_SECONDS": "3600",
+            "PARQUET_MAX_BUFFER_BYTES": str(8 * 1024 * 1024),
+            "PARQUET_RETRIES": "3",
+            "PARQUET_BACKOFF_SECONDS": "0.75",
+        }
+        with mock.patch.dict(os.environ, clean_parquet_env):
+            bot = TradingBot(api_key=api_key, api_secret=api_secret, config=cfg)
+
+            df = bot.get_historical_bars(
+                cfg.symbol,
+                cfg.history_timeframe,
+                days_back=cfg.history_days_back,
+            )
+
+        print("\n----- live get_historical_bars() returned DataFrame -----")
+        print(f"shape: {df.shape}")
+        print(f"columns: {list(df.columns)}")
+        print(f"index dtype: {df.index.dtype}")
+        print(df.head(10).to_string())
+        print("----- end live DataFrame -----\n")
+
+        self.assertIsInstance(df, pd.DataFrame)
+        self.assertIsInstance(df.index, pd.DatetimeIndex)
+        self.assertFalse(df.empty)
+        self.assertTrue(df.index.is_monotonic_increasing)
+
+        expected_cols = ["open", "high", "low", "close", "volume"]
+        self.assertTrue(set(expected_cols).issubset(df.columns))
+        self.assertFalse(df[expected_cols].isna().any().any())
+        self.assertTrue((df[["open", "high", "low", "close"]] > 0).all().all())
+        self.assertTrue((df["volume"] >= 0).all())
+
+        latest_ts = df.index.max()
+        if latest_ts.tzinfo is None:
+            latest_ts = latest_ts.tz_localize(UTC)
+        else:
+            latest_ts = latest_ts.tz_convert(UTC)
+        self.assertGreater(latest_ts, pd.Timestamp.now(tz=UTC) - pd.Timedelta(days=2))
 
 
 class TestTradingBotLogging(unittest.TestCase):
