@@ -1,4 +1,49 @@
-# test_alpaca_crypto_bot.py
+"""Unit tests for :class:`~alpaca_crypto_bot.trading_bot.TradingBot`.
+
+This module exercises core trading-bot behavior without live Alpaca connectivity.
+External I/O (REST clients, websockets, filesystem analytics) is replaced with
+``unittest.mock`` patches so tests remain fast and deterministic.
+
+Test layout
+-----------
+- :class:`TestTradingBotCore` — construction, env credentials, indicator math.
+- :class:`TestTradingBotDataAccess` — historical bars and latest-quote helpers.
+- :class:`TestTradingBotLogging` — optional CSV trade/equity/stop logs.
+- :class:`TestTradingLogic` — entry, trailing stop, bar aggregation.
+- :class:`TestRunBootSequence` — async ``run()`` startup and history priming.
+
+Environment notes
+-----------------
+Tests patch ``ALPACA_API_KEY`` and ``ALPACA_SECRET_KEY`` locally. Numeric Parquet
+settings (for example ``PARQUET_MAX_BUFFER_BYTES``) are still read from the process
+environment if set. Avoid inline comments on the same line as numeric values in
+``.env`` when using Docker ``--env-file``; restart the devcontainer or ``export``
+clean values before running tests.
+
+Example usage
+-------------
+Run the full module::
+
+    pytest tests/test_alpaca_crypto_bot.py -v
+
+Run a single test class::
+
+    pytest tests/test_alpaca_crypto_bot.py::TestTradingBotCore -v
+
+Run one test method::
+
+    pytest tests/test_alpaca_crypto_bot.py::TestTradingBotCore::test_add_indicators -v
+
+Filter by keyword::
+
+    pytest tests/test_alpaca_crypto_bot.py -k "trailing_stop" -v
+
+Run via unittest (module docstring compatibility)::
+
+    python -m unittest tests.test_alpaca_crypto_bot -v
+"""
+from __future__ import annotations
+
 import os
 import asyncio
 import tempfile
@@ -10,13 +55,31 @@ from datetime import datetime, timedelta, UTC
 import pandas as pd
 import numpy as np
 
-# Adjust this import if your file is named differently
 from alpaca_crypto_bot import TradingBot, TradingBotConfig
+
 TARGET = TradingBot.__module__
 
-def make_df(n=300, start=None):
-    """
-    Build a simple OHLCV DataFrame with deterministic values.
+
+def make_df(n: int = 300, start: datetime | None = None) -> pd.DataFrame:
+    """Build a synthetic minute OHLCV DataFrame for indicator and logic tests.
+
+    Prices follow a linear ramp in ``close``; volume and trade counts are random
+    integers. The index is a UTC-aligned ``DatetimeIndex`` at one-minute frequency.
+
+    Args:
+        n: Number of one-minute bars to generate.
+        start: First bar timestamp (UTC). Defaults to ``now - n minutes``.
+
+    Returns:
+        DataFrame indexed by timestamp with columns ``open``, ``high``, ``low``,
+        ``close``, ``volume``, ``trade_count``, ``vwap``, and ``symbol``.
+
+    Example:
+        >>> df = make_df(60)
+        >>> df["close"].is_monotonic_increasing
+        True
+        >>> len(df)
+        60
     """
     start = start or (datetime.now(UTC) - timedelta(minutes=n))
     idx = pd.date_range(start=start, periods=n, freq="min")
@@ -38,25 +101,65 @@ def make_df(n=300, start=None):
 
 
 class AsyncTestCase(unittest.IsolatedAsyncioTestCase):
-    """
-    Base class to run async tests cleanly on Python 3.8+.
+    """Base class for ``async def`` test methods on Python 3.8+.
+
+    Subclasses use the event loop provided by :class:`unittest.IsolatedAsyncioTestCase`
+    so coroutines such as ``await bot.run()`` can be exercised without manual loop
+    management.
+
+    Example:
+        class MyAsyncTests(AsyncTestCase):
+            async def test_coroutine(self):
+                result = await some_async_fn()
+                self.assertIsNone(result)
     """
 
 
 class TestTradingBotCore(unittest.TestCase):
-    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_API_SECRET": "secret"})
+    """Tests for bot construction and pure indicator helpers.
+
+    Alpaca REST clients are mocked; credentials come from patched environment
+    variables rather than a real ``.env`` file.
+    """
+
+    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_SECRET_KEY": "secret"})
     @mock.patch(f"{TARGET}.CryptoHistoricalDataClient")
     @mock.patch(f"{TARGET}.TradingClient")
     def test_init_and_env(self, m_trading_client, m_hist_client):
+        """``TradingBot`` reads API keys from the environment and builds clients.
+
+        Verifies that :class:`~alpaca.trading.client.TradingClient` and
+        :class:`~alpaca.data.historical.crypto.CryptoHistoricalDataClient` are
+        constructed exactly once when keys are present in ``os.environ``.
+
+        Args:
+            m_trading_client: Mocked trading REST client class.
+            m_hist_client: Mocked crypto historical data client class.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_alpaca_crypto_bot.py::TestTradingBotCore::test_init_and_env -v
+        """
         cfg = TradingBotConfig(logs_dir=tempfile.mkdtemp())
-        bot = TradingBot(config=cfg)  # must pick keys from env
+        bot = TradingBot(config=cfg)
         self.assertIsNotNone(bot.trade_client)
         self.assertIsNotNone(bot.hist_client)
         m_trading_client.assert_called_once()
         m_hist_client.assert_called_once()
 
-    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_API_SECRET": "secret"})
+    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_SECRET_KEY": "secret"})
     def test_add_indicators(self):
+        """``add_indicators`` appends SMA, ATR, and RSI columns with finite tail values.
+
+        Uses :func:`make_df` only; does not instantiate ``TradingBot``, so no
+        Parquet sink or Alpaca clients are required.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_alpaca_crypto_bot.py::TestTradingBotCore::test_add_indicators -v
+        """
         df = make_df(250)
         out = TradingBot.add_indicators(
             df,
@@ -70,20 +173,37 @@ class TestTradingBotCore(unittest.TestCase):
 
 
 class TestTradingBotDataAccess(unittest.TestCase):
-    def setUp(self):
+    """Tests for market-data helpers that wrap Alpaca historical/quote APIs.
+
+    Each test builds a ``TradingBot`` with mocked clients and injects return values
+    on ``hist_client`` method mocks.
+    """
+
+    def setUp(self) -> None:
+        """Create a temporary logs directory and default :class:`TradingBotConfig`."""
         self.tmpdir = tempfile.mkdtemp()
         self.cfg = TradingBotConfig(logs_dir=self.tmpdir)
 
-    def tearDown(self):
-        # temp dir auto-clean handled by OS; tests don't depend on cleanup
+    def tearDown(self) -> None:
+        """No explicit cleanup; the OS reclaims the temporary directory."""
         pass
 
-    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_API_SECRET": "secret"})
+    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_SECRET_KEY": "secret"})
     @mock.patch(f"{TARGET}.CryptoHistoricalDataClient")
     @mock.patch(f"{TARGET}.TradingClient")
     def test_get_current_price(self, m_trading_client, m_hist_client):
+        """``get_current_price`` returns ask or bid from the latest quote payload.
+
+        Args:
+            m_trading_client: Mocked trading client class.
+            m_hist_client: Mocked historical client class.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_alpaca_crypto_bot.py::TestTradingBotDataAccess::test_get_current_price -v
+        """
         bot = TradingBot(config=self.cfg)
-        # mock latest quote response
         quote = {bot.cfg.symbol: SimpleNamespace(ask_price=1.23, bid_price=1.22)}
         bot.hist_client.get_crypto_latest_quote.return_value = quote
 
@@ -92,12 +212,25 @@ class TestTradingBotDataAccess(unittest.TestCase):
         self.assertEqual(ask, 1.23)
         self.assertEqual(bid, 1.22)
 
-    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_API_SECRET": "secret"})
+    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_SECRET_KEY": "secret"})
     @mock.patch(f"{TARGET}.CryptoHistoricalDataClient")
     @mock.patch(f"{TARGET}.TradingClient")
     def test_get_historical_bars(self, m_trading_client, m_hist_client):
+        """``get_historical_bars`` normalizes Alpaca bar responses to a DatetimeIndex.
+
+        The mock returns an object with a ``.df`` attribute, matching the shape
+        produced by ``CryptoHistoricalDataClient.get_crypto_bars``.
+
+        Args:
+            m_trading_client: Mocked trading client class.
+            m_hist_client: Mocked historical client class.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_alpaca_crypto_bot.py::TestTradingBotDataAccess::test_get_historical_bars -v
+        """
         bot = TradingBot(config=self.cfg)
-        # object with .df attribute as alpaca client returns
         bars_obj = SimpleNamespace(df=make_df(120))
         bot.hist_client.get_crypto_bars.return_value = bars_obj
 
@@ -107,10 +240,26 @@ class TestTradingBotDataAccess(unittest.TestCase):
 
 
 class TestTradingBotLogging(unittest.TestCase):
-    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_API_SECRET": "secret"})
+    """Tests for optional CSV logging of trades, equity, and stop-loss updates."""
+
+    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_SECRET_KEY": "secret"})
     @mock.patch(f"{TARGET}.CryptoHistoricalDataClient")
     @mock.patch(f"{TARGET}.TradingClient")
     def test_logging_to_csv(self, m_trading_client, m_hist_client):
+        """CSV log helpers append one row per event to configured paths.
+
+        Asserts that trade, equity, and stop-change files exist and contain a single
+        row after three logging calls.
+
+        Args:
+            m_trading_client: Mocked trading client class.
+            m_hist_client: Mocked historical client class.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_alpaca_crypto_bot.py::TestTradingBotLogging::test_logging_to_csv -v
+        """
         tmpdir = tempfile.mkdtemp()
         cfg = TradingBotConfig(logs_dir=tmpdir)
         bot = TradingBot(config=cfg)
@@ -132,51 +281,100 @@ class TestTradingBotLogging(unittest.TestCase):
 
 
 class TestTradingLogic(unittest.TestCase):
-    def setUp(self):
+    """Tests for async trade logic, trailing stops, and live bar aggregation.
+
+    Uses short SMA/ATR/RSI periods and a low ``stop_multiplier`` so signals
+    trigger on small synthetic histories from :func:`make_df`.
+    """
+
+    def setUp(self) -> None:
+        """Configure a temp logs dir and aggressive indicator periods for fast signals."""
         self.tmpdir = tempfile.mkdtemp()
-        self.cfg = TradingBotConfig(logs_dir=self.tmpdir, sma_periods=[5, 10, 20], atr_period=3, rsi_period=3, stop_multiplier=5.0)
+        self.cfg = TradingBotConfig(
+            logs_dir=self.tmpdir,
+            sma_periods=[5, 10, 20],
+            atr_period=3,
+            rsi_period=3,
+            stop_multiplier=5.0,
+        )
 
     def _prime_history_with_bullish_indicators(self, bot: TradingBot) -> pd.DataFrame:
+        """Return indicator-enriched history with a bullish tail (SMA stack + RSI > 50).
+
+        Mutates the last ten closes into an uptrend so entry conditions are met
+        when :meth:`TradingBot.trade_logic` runs.
+
+        Args:
+            bot: Bot instance whose config supplies SMA/ATR/RSI parameters.
+
+        Returns:
+            DataFrame with indicator columns suitable for ``trade_logic``.
+
+        Example:
+            Used internally before ``asyncio.run(bot.trade_logic(hist))`` in entry tests.
+        """
         df = make_df(60)
-        # enforce a strong uptrend on last rows so SMA5>10>20 and RSI>50
         df.loc[df.index[-10]:, "close"] = np.linspace(2.0, 3.0, 10)
         df["open"] = df["close"] - 0.01
         df["high"] = df["close"] + 0.02
         df["low"] = df["close"] - 0.03
-        with_ind = TradingBot.add_indicators(df, bot.cfg.sma_periods, bot.cfg.atr_period, bot.cfg.rsi_period)
+        with_ind = TradingBot.add_indicators(
+            df, bot.cfg.sma_periods, bot.cfg.atr_period, bot.cfg.rsi_period
+        )
         return with_ind
 
-    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_API_SECRET": "secret"})
+    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_SECRET_KEY": "secret"})
     @mock.patch(f"{TARGET}.CryptoHistoricalDataClient")
     @mock.patch(f"{TARGET}.TradingClient")
     def test_entry_logic_places_order_and_logs(self, m_trading_client, m_hist_client):
+        """Bullish history triggers a limit BUY, stop-loss log row, and ``submit_limit``.
+
+        Account equity and open positions/orders are stubbed so entry preconditions
+        pass without Alpaca account state.
+
+        Args:
+            m_trading_client: Mocked trading client class.
+            m_hist_client: Mocked historical client class.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_alpaca_crypto_bot.py::TestTradingLogic::test_entry_logic_places_order_and_logs -v
+        """
         bot = TradingBot(config=self.cfg)
         bot.get_all_positions = mock.Mock(return_value=[])
         bot.get_all_open_orders = mock.Mock(return_value=[])
         bot.get_account_equity = mock.Mock(return_value=10000.0)
-        # price
-        bot.get_current_price = mock.Mock(side_effect=[2.50, 2.49])  # ask then bid
-
-        # stub submit order
+        bot.get_current_price = mock.Mock(side_effect=[2.50, 2.49])
         bot.submit_limit = mock.Mock(return_value=SimpleNamespace(id="order1"))
 
         hist = self._prime_history_with_bullish_indicators(bot)
-
-        # Run logic
         asyncio.run(bot.trade_logic(hist))
 
-        # Should have placed a BUY and logged
         bot.submit_limit.assert_called_once()
         self.assertEqual(len(bot.trade_log_df), 1)
         self.assertIn("stop_loss", bot.trade_log_df.columns)
 
-    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_API_SECRET": "secret"})
+    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_SECRET_KEY": "secret"})
     @mock.patch(f"{TARGET}.CryptoHistoricalDataClient")
     @mock.patch(f"{TARGET}.TradingClient")
     def test_trailing_stop_updates_and_stopout(self, m_trading_client, m_hist_client):
+        """An open position trails the stop upward, then exits on stop-out (``SELL_SL``).
+
+        Runs :meth:`TradingBot.trade_logic` twice: first to raise the stop on higher
+        prices, second to simulate bid at or below the stop and assert a sell log.
+
+        Args:
+            m_trading_client: Mocked trading client class.
+            m_hist_client: Mocked historical client class.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_alpaca_crypto_bot.py::TestTradingLogic::test_trailing_stop_updates_and_stopout -v
+        """
         bot = TradingBot(config=self.cfg)
 
-        # Assume already in position with one trade log row
         bot.trade_log_df = pd.DataFrame(
             [
                 {
@@ -190,68 +388,72 @@ class TestTradingLogic(unittest.TestCase):
             ]
         )
 
-        # Position exists; open orders none
-        pos = SimpleNamespace(symbol=bot.cfg.symbol_alt, qty="100")  # Alpaca qty is str
+        pos = SimpleNamespace(symbol=bot.cfg.symbol_alt, qty="100")
         bot.get_all_positions = mock.Mock(return_value=[pos])
         bot.get_all_open_orders = mock.Mock(return_value=[])
-
-        # Prices for ask/bid during logic
-        # First run: raise stop (close-ATR*mult > current)
-        # Second run: stopout (bid <= current_stop)
         bot.get_current_price = mock.Mock(side_effect=[2.60, 2.59, 1.49, 1.49])
-
-        # Account equity for PnL logging
         bot.get_account_equity = mock.Mock(return_value=10000.0)
-
-        # submit sell order mock
         bot.submit_limit = mock.Mock(return_value=SimpleNamespace(id="sell1"))
 
-        # Build history with a gradual rise (keeps ATR small so stop can trail up)
         df = make_df(40)
-        # Smoothly ramp the last 10 closes a bit higher (e.g., +0.30 over 10 mins)
         tail = df.index[-10:]
         df.loc[tail, "close"] = np.linspace(df["close"].iloc[-11], df["close"].iloc[-11] + 0.30, 10)
-
-        # Keep consistent OHLC around the new closes
         df["open"] = df["close"] - 0.01
         df["high"] = df["close"] + 0.02
-        df["low"]  = df["close"] - 0.03
+        df["low"] = df["close"] - 0.03
 
-        hist = TradingBot.add_indicators(df, bot.cfg.sma_periods, bot.cfg.atr_period, bot.cfg.rsi_period)
+        hist = TradingBot.add_indicators(
+            df, bot.cfg.sma_periods, bot.cfg.atr_period, bot.cfg.rsi_period
+        )
 
-        # 1) Update should trail the stop up
         asyncio.run(bot.trade_logic(hist))
         self.assertGreater(float(bot.trade_log_df.iloc[-1]["stop_loss"]), 1.50)
         self.assertGreaterEqual(len(bot.stop_change_log_df), 1)
 
-        # 2) Now simulate stop-out: make current stop higher than bid
-        # Reuse same hist (stop already trailed), prices set via side_effect above
         asyncio.run(bot.trade_logic(hist))
-        # Should have sold and logged equity + trade
         self.assertTrue(any(bot.trade_log_df["action"] == "SELL_SL"))
         self.assertGreaterEqual(len(bot.equity_log_df), 1)
         self.assertTrue(bot.submit_limit.called)
 
-    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_API_SECRET": "secret"})
+    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_SECRET_KEY": "secret"})
     @mock.patch(f"{TARGET}.CryptoHistoricalDataClient")
     @mock.patch(f"{TARGET}.TradingClient")
     def test_aggregate_bars(self, m_trading_client, m_hist_client):
+        """``_aggregate_bars`` rolls three one-minute bars into one OHLCV row.
+
+        Checks open/high/low/close extremes, summed volume and trade_count, VWAP,
+        and that the aggregated index uses the last source bar timestamp.
+
+        Args:
+            m_trading_client: Mocked trading client class.
+            m_hist_client: Mocked historical client class.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_alpaca_crypto_bot.py::TestTradingLogic::test_aggregate_bars -v
+        """
         bot = TradingBot(config=self.cfg)
 
         t0 = datetime.now(UTC)
-        # Create 3 one-minute bar objects
+
         def mk_bar(ts, o, h, l, c, v, tc, vw):
             return SimpleNamespace(
                 symbol="XRP/USD",
-                open=o, high=h, low=l, close=c,
-                volume=v, trade_count=tc, vwap=vw,
+                open=o,
+                high=h,
+                low=l,
+                close=c,
+                volume=v,
+                trade_count=tc,
+                vwap=vw,
                 timestamp=ts,
             )
 
         bars = [
             mk_bar(t0, 2.0, 2.2, 1.9, 2.1, 10, 3, 2.05),
             mk_bar(t0 + timedelta(minutes=1), 2.1, 2.3, 2.0, 2.2, 12, 4, 2.15),
-            mk_bar(t0 + timedelta(minutes=2), 2.2, 2.4, 2.1, 2.3, 8,  2,  2.25),
+            mk_bar(t0 + timedelta(minutes=2), 2.2, 2.4, 2.1, 2.3, 8, 2, 2.25),
         ]
 
         df = asyncio.run(bot._aggregate_bars(bars))
@@ -259,18 +461,18 @@ class TestTradingLogic(unittest.TestCase):
         row = df.iloc[0]
         self.assertAlmostEqual(row["open"], 2.0)
         self.assertAlmostEqual(row["high"], 2.4)
-        self.assertAlmostEqual(row["low"], 1.9)            
+        self.assertAlmostEqual(row["low"], 1.9)
         self.assertAlmostEqual(row["close"], 2.3)
         self.assertEqual(row["volume"], 30)
         self.assertEqual(row["trade_count"], 9)
         self.assertAlmostEqual(row["vwap"], 2.1433333333, places=6)
-
-        # timestamp sanity: aggregated bar indexed by the last bar’s timestamp
         self.assertEqual(pd.to_datetime(bars[-1].timestamp), df.index[0])
 
 
 class TestRunBootSequence(AsyncTestCase):
-    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_API_SECRET": "secret"})
+    """Tests for the async startup path that primes history and enters streaming."""
+
+    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_SECRET_KEY": "secret"})
     @mock.patch(f"{TARGET}.CryptoDataStream")
     @mock.patch(f"{TARGET}.TradingStream")
     @mock.patch(f"{TARGET}.CryptoHistoricalDataClient")
@@ -278,22 +480,34 @@ class TestRunBootSequence(AsyncTestCase):
     async def test_run_primes_history_and_calls_stream(
         self, m_trading_client, m_hist_client, m_trade_stream, m_crypto_stream
     ):
-        # Arrange minimal bot with temp logs dir
+        """``run`` loads historical bars with indicators and invokes ``_stream`` once.
+
+        Websocket streams are not started; :meth:`TradingBot._stream` is patched to
+        a no-op coroutine so the test finishes without network I/O.
+
+        Args:
+            m_trading_client: Mocked trading client class.
+            m_hist_client: Mocked historical client class.
+            m_trade_stream: Mocked trading websocket stream class.
+            m_crypto_stream: Mocked crypto market data stream class.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_alpaca_crypto_bot.py::TestRunBootSequence::test_run_primes_history_and_calls_stream -v
+        """
         cfg = TradingBotConfig(logs_dir=tempfile.mkdtemp(), history_days_back=2)
         bot = TradingBot(config=cfg)
 
-        # Prime history: return a df-like object from get_crypto_bars
         bars_obj = SimpleNamespace(df=make_df(200))
         bot.hist_client.get_crypto_bars.return_value = bars_obj
 
-        # Patch _stream to avoid running websockets; just a noop coroutine
         async def fake_stream():
             return None
 
         with mock.patch.object(bot, "_stream", side_effect=fake_stream) as m_stream:
             await bot.run()
 
-        # History computed with indicators
         self.assertIsNotNone(bot.historical_df)
         self.assertIn("RSI", bot.historical_df.columns)
         m_stream.assert_called_once()

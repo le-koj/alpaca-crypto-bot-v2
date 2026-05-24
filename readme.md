@@ -35,8 +35,8 @@ Features include:
 └── README.md
 
 ⚙️ Installation
-git clone https://github.com/le-koj/alpaca-crypto-bot.git
-cd alpaca-crypto-bot
+git clone https://github.com/le-koj/alpaca-crypto-bot-v2.git
+cd alpaca-crypto-bot-v2
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -120,6 +120,12 @@ print(result.trades.tail())
 Run the full test suite:
 
 pytest -q
+
+# All tests in one class
+pytest tests/test_alpaca_crypto_bot.py::TestTradingBotCore -v
+
+# One specific test
+pytest tests/test_alpaca_crypto_bot.py::TestTradingBotCore::test_init_and_env -v
 
 
 Tests include:

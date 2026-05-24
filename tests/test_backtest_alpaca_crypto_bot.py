@@ -1,15 +1,50 @@
-# tests/test_backtest_alpaca_crypto_bot.py
+"""Unit tests for :class:`~alpaca_crypto_bot.backtest_alpaca_crypto_bot.Backtester`.
+
+This module validates offline backtesting: configuration rules, input data
+requirements, indicator preparation (auto or precomputed), warmup behavior,
+entry/exit logic with trailing stops, position sizing modes, and summary metrics.
+
+No Alpaca API calls or network I/O are required; tests use synthetic OHLCV series
+from :func:`build_ohlcv_series`.
+
+Test layout
+-----------
+- :class:`TestBacktestConfig` — ``BacktestConfig.validate()`` sizing and range rules.
+- :class:`TestBacktesterInit` — DataFrame schema, index type, indicator columns.
+- :class:`TestBacktesterLogic` — ``run()`` outcomes: warmup, trades, equity, RSI toggle.
+
+Example usage
+-------------
+Run the full module::
+
+    pytest tests/test_backtest_alpaca_crypto_bot.py -v
+
+Run a single test class::
+
+    pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterLogic -v
+
+Run one test method::
+
+    pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterLogic::test_entry_and_stopout_with_trailing_stop -v
+
+Filter by keyword::
+
+    pytest tests/test_backtest_alpaca_crypto_bot.py -k "risk_percentage" -v
+
+Run via unittest::
+
+    python -m unittest tests.test_backtest_alpaca_crypto_bot -v
+"""
+from __future__ import annotations
+
 import unittest
 from datetime import datetime, timedelta, UTC
 
 import numpy as np
 import pandas as pd
 
-# Package exports (per your __init__.py)
 from alpaca_crypto_bot import Backtester, BacktestConfig, TradingBot
 
-
-# ---------- Test helpers ----------
 
 def build_ohlcv_series(
     n: int = 300,
@@ -20,26 +55,52 @@ def build_ohlcv_series(
     add_drop_at: int | None = None,
     drop_to: float = 1.40,
 ) -> pd.DataFrame:
-    """
-    Create a smooth uptrend with tight candles (small ATR) and an optional late sharp drop
-    to trigger a trailing stop. Time index is timezone-aware (UTC).
+    """Build a synthetic UTC OHLCV series for backtest scenarios.
+
+    Produces a steady uptrend with tight candles (small ATR). Optionally replaces
+    the tail from ``add_drop_at`` onward with a linear drop to ``drop_to`` to
+    trigger a trailing stop-out after an entry.
+
+    Args:
+        n: Number of one-minute bars.
+        start: First bar timestamp (UTC-aware). Defaults to ``now - n minutes``.
+        base: Starting close price before the slope is applied.
+        step: Per-bar increment added to ``close`` during the uptrend.
+        spread: Total high-low range around ``close`` (split evenly for open/high/low).
+        add_drop_at: Bar index where the drop segment begins; ``None`` skips the drop.
+        drop_to: Target close at the final bar when a drop segment is used.
+
+    Returns:
+        DataFrame with UTC ``DatetimeIndex`` and columns ``open``, ``high``, ``low``,
+        ``close``, ``volume``, ``trade_count``, ``vwap``, ``symbol``.
+
+    Example:
+        Uptrend only (warmup / no stop-out)::
+
+            df = build_ohlcv_series(n=100)
+
+        Uptrend then sharp drop (entry + stop-out tests)::
+
+            df = build_ohlcv_series(n=362, add_drop_at=260, drop_to=1.50)
+
+        Feed into a backtester::
+
+            cfg = BacktestConfig(fixed_trade_size_usd=100.0)
+            result = Backtester(df, initial_equity=1000.0, config=cfg).run()
     """
     start = start or (datetime.now(UTC) - timedelta(minutes=n))
     idx = pd.date_range(start=start, periods=n, freq="min", tz=UTC)
 
-    # Build close series: steady slope, then optional drop near the end
     close = base + np.arange(n) * step
     if add_drop_at is not None and 0 <= add_drop_at < n:
         close[add_drop_at:] = np.linspace(close[add_drop_at], drop_to, n - add_drop_at)
 
     df = pd.DataFrame(index=idx)
     df["close"] = close
-    # Tight candles keep ATR small during the climb
     half = spread / 2.0
     df["open"] = df["close"] - half
     df["high"] = df["close"] + half
     df["low"] = df["close"] - half
-    # Extra fields (not used by backtester but realistic)
     df["volume"] = 50
     df["trade_count"] = 3
     df["vwap"] = df["close"]
@@ -48,76 +109,141 @@ def build_ohlcv_series(
 
 
 class TestBacktestConfig(unittest.TestCase):
+    """Tests for :meth:`~alpaca_crypto_bot.backtest_alpaca_crypto_bot.BacktestConfig.validate`.
+
+    Ensures exactly one of ``risk_percentage`` or ``fixed_trade_size_usd`` is set
+    and that numeric fields stay within allowed ranges.
+    """
+
     def test_validation_requires_exactly_one_sizing(self):
-        # neither sizing -> error
+        """Reject invalid sizing combinations and accept one valid mode.
+
+        Covers: neither sizing, both sizing, out-of-range risk/fixed size, and
+        valid ``risk_percentage`` or ``fixed_trade_size_usd`` configs.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktestConfig::test_validation_requires_exactly_one_sizing -v
+        """
         with self.assertRaises(ValueError):
             BacktestConfig(risk_percentage=None, fixed_trade_size_usd=None).validate()
-        # both sizing -> error
         with self.assertRaises(ValueError):
             BacktestConfig(risk_percentage=0.5, fixed_trade_size_usd=100).validate()
-        # invalid ranges -> errors
         with self.assertRaises(ValueError):
             BacktestConfig(risk_percentage=0.0).validate()
         with self.assertRaises(ValueError):
             BacktestConfig(risk_percentage=1.5).validate()
         with self.assertRaises(ValueError):
             BacktestConfig(fixed_trade_size_usd=0).validate()
-        # valid
         BacktestConfig(risk_percentage=0.5).validate()
         BacktestConfig(fixed_trade_size_usd=100).validate()
 
 
 class TestBacktesterInit(unittest.TestCase):
+    """Tests for :class:`~alpaca_crypto_bot.backtest_alpaca_crypto_bot.Backtester` construction.
+
+    Verifies input DataFrame requirements and whether indicators are computed
+    automatically or taken from pre-enriched history.
+    """
+
     def test_requires_datetime_index_and_ohlc(self):
-        df = pd.DataFrame({"open": [1], "high": [1], "low": [1], "close": [1]}, index=[0])  # bad index
+        """Raise ``ValueError`` when the index is not datetime-like or OHLC is incomplete.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterInit::test_requires_datetime_index_and_ohlc -v
+        """
+        df = pd.DataFrame(
+            {"open": [1], "high": [1], "low": [1], "close": [1]},
+            index=[0],
+        )
         with self.assertRaises(ValueError):
             Backtester(df, initial_equity=1000, config=BacktestConfig(fixed_trade_size_usd=100))
 
         df2 = build_ohlcv_series(n=5)
-        df2 = df2.drop(columns=["open"])  # missing column
+        df2 = df2.drop(columns=["open"])
         with self.assertRaises(ValueError):
             Backtester(df2, initial_equity=1000, config=BacktestConfig(fixed_trade_size_usd=100))
 
     def test_auto_adds_indicators_if_missing(self):
-        df = build_ohlcv_series(n=260)  # enough bars for SMA200
-        # No indicators present; Backtester should compute them using TradingBot.add_indicators
+        """Compute SMA, ATR, and RSI via :meth:`TradingBot.add_indicators` when absent.
+
+        Requires enough bars (``n >= 260``) for the default SMA 200 window.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterInit::test_auto_adds_indicators_if_missing -v
+        """
+        df = build_ohlcv_series(n=260)
         bt = Backtester(df, initial_equity=1000.0, config=BacktestConfig(fixed_trade_size_usd=100))
-        # Indicators should now be present on bt.data
         for col in [f"SMA_{p}" for p in bt.cfg.sma_periods] + ["ATR", "RSI"]:
             self.assertIn(col, bt.data.columns)
 
     def test_uses_existing_indicators_when_provided(self):
+        """Skip auto-indicator computation when SMA/ATR/RSI columns already exist.
+
+        Precomputes indicators with the same helper as the live bot to assert parity.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterInit::test_uses_existing_indicators_when_provided -v
+        """
         df = build_ohlcv_series(n=260)
-        # Precompute indicators using the same function as live bot to ensure parity
-        df_ind = TradingBot.add_indicators(df, sma_periods=[20, 50, 200], atr_period=14, rsi_period=14)
+        df_ind = TradingBot.add_indicators(
+            df, sma_periods=[20, 50, 200], atr_period=14, rsi_period=14
+        )
         bt = Backtester(df_ind, initial_equity=1000.0, config=BacktestConfig(fixed_trade_size_usd=100))
         for col in ["SMA_20", "SMA_50", "SMA_200", "ATR", "RSI"]:
             self.assertIn(col, bt.data.columns)
 
 
 class TestBacktesterLogic(unittest.TestCase):
+    """Integration tests for :meth:`~alpaca_crypto_bot.backtest_alpaca_crypto_bot.Backtester.run`.
+
+    Exercises end-to-end simulation: warmup gating, buy/sell cycles, equity curve
+    length, summary metrics, risk-based sizing, and the ``require_rsi`` flag.
+    """
+
     def test_warmup_no_trades_when_all_sma_nan(self):
-        # Fewer rows than the longest SMA -> warmup should block entries
-        df = build_ohlcv_series(n=100)  # < 200
-        cfg = BacktestConfig(fixed_trade_size_usd=100)  # default SMAs [20,50,200]
+        """Produce no trades when history is shorter than the longest SMA period.
+
+        With default SMA periods ``[20, 50, 200]`` and only 100 bars, warmup blocks
+        entries; equity stays at ``initial_equity``.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterLogic::test_warmup_no_trades_when_all_sma_nan -v
+        """
+        df = build_ohlcv_series(n=100)
+        cfg = BacktestConfig(fixed_trade_size_usd=100)
         bt = Backtester(df, initial_equity=1000.0, config=cfg)
         res = bt.run()
         self.assertTrue(res.trades.empty)
         self.assertEqual(len(res.equity_curve), len(df))
-        # Equity should remain constant (no realized PnL)
         self.assertAlmostEqual(res.summary["initial_equity"], res.summary["final_equity"], places=8)
         self.assertEqual(res.summary["num_trades"], 0)
 
     def test_entry_and_stopout_with_trailing_stop(self):
+        """Complete one round-trip: BUY on uptrend, SELL when price drops through stop.
+
+        Uses a late sharp drop (``add_drop_at=260``) and ``fixed_trade_size_usd`` for
+        deterministic sizing. Asserts trade counts, equity curve length, PnL consistency,
+        and summary fields ``max_drawdown_pct`` / ``return_pct``.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterLogic::test_entry_and_stopout_with_trailing_stop -v
         """
-        Build a low-ATR uptrend so entry occurs, then a sharp drop to stop out.
-        Use a moderate stop multiplier to ensure the trail rises enough before the drop.
-        """
-        # 300 bars total, drop begins at 260 to a much lower level
         df = build_ohlcv_series(n=362, add_drop_at=260, drop_to=1.50, step=0.002, spread=0.01)
         cfg = BacktestConfig(
-            fixed_trade_size_usd=100.0,  # deterministic sizing
-            stop_multiplier=5.0,         # moderate trail for test stability
+            fixed_trade_size_usd=100.0,
+            stop_multiplier=5.0,
             sma_periods=[20, 50, 200],
             atr_period=14,
             rsi_period=14,
@@ -125,20 +251,17 @@ class TestBacktesterLogic(unittest.TestCase):
         bt = Backtester(df, initial_equity=1000.0, config=cfg)
         res = bt.run()
 
-        # We expect exactly one complete trade (BUY then SELL on stop)
         buys = res.trades[res.trades["action"] == "BUY"]
         sells = res.trades[res.trades["action"] == "SELL"]
         self.assertGreaterEqual(len(buys), 1)
         self.assertGreaterEqual(len(sells), 1)
-        self.assertEqual(res.summary["num_trades"], len(sells))  # num_trades counts completed (SELL) trades
+        self.assertEqual(res.summary["num_trades"], len(sells))
 
-        # Verify equity curve length and that final equity matches initial + realized pnl
         self.assertEqual(len(res.equity_curve), len(df))
         total_pnl = float(res.summary["total_realized_pnl"])
         expected_final = 1000.0 + total_pnl
         self.assertAlmostEqual(res.summary["final_equity"], expected_final, places=6)
 
-        # Max drawdown is defined and return_pct is consistent
         self.assertIn("max_drawdown_pct", res.summary)
         self.assertAlmostEqual(
             res.summary["return_pct"],
@@ -147,23 +270,28 @@ class TestBacktesterLogic(unittest.TestCase):
         )
 
     def test_risk_percentage_sizing_reserves_and_restores_equity(self):
-        """
-        With risk_percentage sizing, available_equity should drop by the notional on BUY,
-        then restore to realized_equity after SELL.
+        """Reserve notional on BUY and restore ``available_equity`` after SELL.
+
+        With ``risk_percentage=0.25``, the first BUY should leave roughly
+        ``initial_equity * 0.75`` available; the last SELL should align
+        ``available_equity`` with ``realized_equity``.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterLogic::test_risk_percentage_sizing_reserves_and_restores_equity -v
         """
         df = build_ohlcv_series(n=300, add_drop_at=260, drop_to=1.50, step=0.002, spread=0.01)
         cfg = BacktestConfig(
-            risk_percentage=0.25,  # use 25% of equity for the position
+            risk_percentage=0.25,
             stop_multiplier=5.0,
         )
         bt = Backtester(df, initial_equity=1000.0, config=cfg)
         res = bt.run()
 
-        # On the first BUY, available_equity should be 1000 - 250 = 750 approximately
         first_buy = res.trades[res.trades["action"] == "BUY"].iloc[0]
         self.assertAlmostEqual(float(first_buy["available_equity"]), 1000.0 - 1000.0 * 0.25, places=6)
 
-        # After SELL, available_equity should equal realized_equity (restored)
         last_sell = res.trades[res.trades["action"] == "SELL"].iloc[-1]
         self.assertAlmostEqual(
             float(last_sell["available_equity"]),
@@ -172,10 +300,15 @@ class TestBacktesterLogic(unittest.TestCase):
         )
 
     def test_require_rsi_toggle(self):
-        """
-        When require_rsi=False, entries ignore RSI>50 but still require SMA ordering.
-        We'll build a dataset where SMA condition is met early; regardless of RSI,
-        an entry should be possible.
+        """Allow entries without RSI > 50 when ``require_rsi=False``.
+
+        SMA ordering can still trigger a BUY on a moderate uptrend even if RSI would
+        otherwise block entry.
+
+        Example:
+            Run only this test::
+
+                pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterLogic::test_require_rsi_toggle -v
         """
         df = build_ohlcv_series(n=260, step=0.001, spread=0.01)
         cfg = BacktestConfig(fixed_trade_size_usd=100.0, stop_multiplier=5.0, require_rsi=False)
