@@ -13,7 +13,7 @@ import pandas as pd
 # Get historical bars (or load from CSV)
 #cfg_live = TradingBotConfig(symbol="XRP/USD")
 cfg_live = TradingBotConfig(
-    symbol="XRP/USD",
+    symbol="SOL/USD",
     log_level="INFO",
     analytics_uri="./analytics",
     enable_csv_logs=False,   # keep True if your tests expect CSVs
