@@ -1,5 +1,6 @@
 # Allow running this file directly: python src/alpaca_crypto_bot/run_backtest.py
 import os, sys
+import argparse
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]        # project root
 SRC  = ROOT / "src"
@@ -10,31 +11,39 @@ from alpaca_crypto_bot.backtest_alpaca_crypto_bot import Backtester, BacktestCon
 from alpaca_crypto_bot.trading_bot import TradingBot, TradingBotConfig
 import pandas as pd
 
-# Get historical bars (or load from CSV)
-#cfg_live = TradingBotConfig(symbol="XRP/USD")
-cfg_live = TradingBotConfig(
-    symbol="SOL/USD",
-    log_level="INFO",
-    analytics_uri="./analytics",
-    enable_csv_logs=False,   # keep True if your tests expect CSVs
-)
-bot = TradingBot(config=cfg_live)
-df = bot.get_historical_bars(cfg_live.symbol, cfg_live.history_timeframe, days_back=365)
+def main():
+    parser = argparse.ArgumentParser(description="Run historical backtest for Alpaca Crypto Bot.")
+    parser.add_argument("--ticker", type=str, default="SOL/USD", help="Symbol to backtest (e.g. SOL/USD, XRP/USD)")
+    parser.add_argument("--days-back", type=int, default=365, help="Number of days of history to download")
+    parser.add_argument("--initial-equity", type=float, default=100.0, help="Initial account equity")
+    args = parser.parse_args()
 
-# Configure backtest (pick ONE sizing method)
-bt_cfg = BacktestConfig(
-    sma_periods=[20, 50, 200],
-    atr_period=14,
-    rsi_period=14,
-    stop_multiplier=15.0,
-    risk_percentage=0.8,         # dynamic sizing: 80% of equity per trade
-    analytics_uri="./analytics",  # or "s3://my-bucket/alpaca"
-    # fixed_trade_size_usd=500.0, # OR fixed sizing (comment risk_percentage)
-)
+    # Get historical bars (or load from CSV)
+    cfg_live = TradingBotConfig(
+        symbol=args.ticker,
+        log_level="INFO",
+        analytics_uri="./analytics",
+        enable_csv_logs=False,   # keep True if your tests expect CSVs
+    )
+    bot = TradingBot(config=cfg_live)
+    df = bot.get_historical_bars(cfg_live.symbol, cfg_live.history_timeframe, days_back=args.days_back)
 
-bt = Backtester(data=df, initial_equity=100.0, config=bt_cfg)
-result = bt.run()
+    # Configure backtest (pick ONE sizing method)
+    bt_cfg = BacktestConfig(
+        sma_periods=[20, 50, 200],
+        atr_period=14,
+        rsi_period=14,
+        stop_multiplier=15.0,
+        risk_percentage=0.8,         # dynamic sizing: 80% of equity per trade
+        analytics_uri="./analytics",  # or "s3://my-bucket/alpaca"
+    )
 
-print(f'\n----- SUMMARY -----\n{result.summary}\n')
-print(result.trades.tail())
-print(result.equity_curve.tail())
+    bt = Backtester(data=df, initial_equity=args.initial_equity, config=bt_cfg)
+    result = bt.run()
+
+    print(f'\n----- SUMMARY -----\n{result.summary}\n')
+    print(result.trades.tail())
+    print(result.equity_curve.tail())
+
+if __name__ == "__main__":
+    main()
