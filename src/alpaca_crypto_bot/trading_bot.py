@@ -53,6 +53,7 @@ from datetime import datetime, timedelta, UTC
 from typing import List, Optional
 
 import pandas as pd
+import pandas_ta as ta
 import numpy as np
 from zoneinfo import ZoneInfo
 
@@ -665,7 +666,7 @@ class TradingBot:
         atr_period: int,
         rsi_period: int,
     ) -> pd.DataFrame:
-        """Compute SMA/ATR/RSI indicators on a copy of `df`.
+        """Compute SMA/ATR/RSI indicators on a copy of `df` using pandas-ta.
 
         Parameters
         ----------
@@ -687,27 +688,45 @@ class TradingBot:
         Notes
         -----
         - This is a pure function (no side‑effects) and is shared with the backtester.
-        - ATR is the rolling mean of true range; RSI uses simple rolling means of
-          gains/losses for parity with the legacy implementation.
+        - Uses pandas_ta for indicator calculations.
         """
         d = df.copy()
+        
+        # Standardize types to numeric to avoid pandas-ta errors
+        for col in ["open", "high", "low", "close", "volume"]:
+            if col in d.columns:
+                d[col] = pd.to_numeric(d[col], errors="coerce")
+
         # SMAs
         for p in sma_periods:
-            d[f"SMA_{p}"] = d["close"].rolling(window=p).mean()
+            sma_series = ta.sma(d["close"], length=p)
+            if sma_series is not None:
+                sma_series.index = d.index
+                d[f"SMA_{p}"] = sma_series
+            else:
+                d[f"SMA_{p}"] = pd.Series(np.nan, index=d.index)
 
         # ATR
-        high_low = d["high"] - d["low"]
-        high_prevclose = (d["high"] - d["close"].shift(1)).abs()
-        low_prevclose = (d["low"] - d["close"].shift(1)).abs()
-        true_range = pd.concat([high_low, high_prevclose, low_prevclose], axis=1).max(axis=1)
-        d["ATR"] = true_range.rolling(window=atr_period).mean()
+        atr_series = ta.atr(
+            high=d["high"],
+            low=d["low"],
+            close=d["close"],
+            length=atr_period,
+        )
+        if atr_series is not None:
+            atr_series.index = d.index
+            d["ATR"] = atr_series
+        else:
+            d["ATR"] = pd.Series(np.nan, index=d.index)
 
         # RSI
-        delta = d["close"].diff()
-        gain = delta.clip(lower=0).rolling(window=rsi_period).mean()
-        loss = (-delta.clip(upper=0)).rolling(window=rsi_period).mean()
-        rs = gain / loss
-        d["RSI"] = 100 - (100 / (1 + rs))
+        rsi_series = ta.rsi(d["close"], length=rsi_period)
+        if rsi_series is not None:
+            rsi_series.index = d.index
+            d["RSI"] = rsi_series
+        else:
+            d["RSI"] = pd.Series(np.nan, index=d.index)
+
         return d
 
     # ---------- Logging ----------

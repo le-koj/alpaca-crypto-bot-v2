@@ -58,7 +58,7 @@ When prompted: “Reopen in Container”.
 
 The container will:
 
-Build a reproducible environment with Python 3.12.
+Build a reproducible environment with Python 3.14.
 
 Install dependencies from requirements.txt.
 

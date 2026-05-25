@@ -22,7 +22,7 @@ from alpaca.data.historical.crypto import CryptoHistoricalDataClient
 from alpaca.data.requests import CryptoBarsRequest
 from alpaca.data.timeframe import TimeFrame
 
-from alpaca_crypto_bot.trading_bot import TradingBotConfig
+from alpaca_crypto_bot.trading_bot import TradingBot, TradingBotConfig
 
 
 @dataclass(frozen=True)
@@ -163,23 +163,17 @@ class HistoricalBarsCSVGenerator:
         enriched = df.copy()
         self._require_ohlc(enriched)
 
-        for col in ["open", "high", "low", "close", "volume"]:
-            if col in enriched.columns:
-                enriched[col] = pd.to_numeric(enriched[col], errors="coerce")
-
         sma_periods = sma_periods or self.cfg.sma_periods
         atr_period = atr_period or self.cfg.atr_period
         rsi_period = rsi_period or self.cfg.rsi_period
 
-        for period in sma_periods:
-            enriched[f"SMA_{period}"] = ta.sma(enriched["close"], length=period)
-        enriched["ATR"] = ta.atr(
-            high=enriched["high"],
-            low=enriched["low"],
-            close=enriched["close"],
-            length=atr_period,
+        # Use the exact same standardized calculation block shared across modules
+        enriched = TradingBot.add_indicators(
+            enriched,
+            sma_periods=sma_periods,
+            atr_period=atr_period,
+            rsi_period=rsi_period,
         )
-        enriched["RSI"] = ta.rsi(enriched["close"], length=rsi_period)
 
         symbol = self._symbol_from_frame(enriched) or self.cfg.symbol
         csv_path = self._save_csv(
