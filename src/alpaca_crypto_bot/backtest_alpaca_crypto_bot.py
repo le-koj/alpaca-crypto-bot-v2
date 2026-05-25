@@ -815,23 +815,6 @@ class Backtester:
         # Record ongoing equity snapshot to track equity curve over time.
         self._log_equity_point(ts)
 
-
-        # 2) Have a position: manage trail and check stopout
-        self._update_trailing_stop(price, atr)
-
-        if price <= self.position.stop:
-            # Stop-out: realize PnL
-            pnl = (price - self.position.entry_price) * self.position.quantity
-            self.realized_equity += pnl
-            self.available_equity = self.realized_equity
-            self._log_trade("SELL", ts, price, self.position.quantity, self.position.stop)
-            self.position = None
-            self._log_equity_point(ts)
-            return
-
-        # still in trade
-        self._log_equity_point(ts)
-
     # ----- Driver -----
 
     def run(self) -> BacktestResult:

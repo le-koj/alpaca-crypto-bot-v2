@@ -147,9 +147,7 @@ class TradingBotConfig:
     - Parquet writing requires `pyarrow`.
     - JSON logs are emitted to stdout and are platform‑friendly (Render/Fly/etc.).
     """
-    
-    print(f"\n-------- Setting TradeBot Configuration -------\n")
-    
+
     symbol: str = "XRP/USD"
     symbol_alt: str = "XRPUSD"  # Some endpoints return this shape in positions
     paper: bool = True

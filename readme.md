@@ -4,7 +4,7 @@ An algorithmic crypto trading bot built with the Alpaca API
  for live and paper trading.
 Features include:
 
-📈 SMA / ATR / RSI strategy with trailing stop-loss.
+📈 SMA / ATR / RSI strategy with trailing stop-loss (powered by `pandas-ta` standard calculations).
 
 🪙 Paper trading (safe by default) or live trading with real Alpaca accounts.
 
@@ -94,10 +94,16 @@ Logs trades, equity, and stop changes to JSON + Parquet.
 
 📊 Backtesting
 
-Run the backtester on historical bars:
+Run the backtester on historical bars. The script supports command-line arguments to customize your simulation:
 
-python src/alpaca_crypto_bot/run_backtest.py
+```bash
+python src/alpaca_crypto_bot/run_backtest.py --ticker SOL/USD --days-back 365 --initial-equity 100.0
+```
 
+Available CLI Options:
+* `--ticker`: The crypto asset pair to run the backtest against (default: `SOL/USD`).
+* `--days-back`: The historical window size in days (default: `365`).
+* `--initial-equity`: Starting account equity in USD (default: `100.0`).
 
 Example snippet:
 
