@@ -403,6 +403,8 @@ class TestTradingLogic(unittest.TestCase):
             atr_period=3,
             rsi_period=3,
             stop_multiplier=5.0,
+            adx_threshold=0.0,
+            vol_surge_factor=0.0,
         )
 
     def _prime_history_with_bullish_indicators(self, bot: TradingBot) -> pd.DataFrame:

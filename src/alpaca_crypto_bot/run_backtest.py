@@ -34,7 +34,7 @@ def main():
         atr_period=14,
         rsi_period=14,
         stop_multiplier=15.0,
-        risk_percentage=0.001,         # dynamic sizing: 0.1% of equity per trade (matches live default)
+        risk_percentage=0.80,         # dynamic sizing: 0.1% of equity per trade (matches live default)
         analytics_uri="./analytics",  # or "s3://my-bucket/alpaca"
     )
 

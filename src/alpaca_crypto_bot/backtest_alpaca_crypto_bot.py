@@ -191,6 +191,11 @@ class BacktestConfig:
 
     # Entry filter
     require_rsi: bool = True
+    require_adx: bool = True          # If True, only enter if ADX > adx_threshold
+    adx_threshold: float = 25.0       # ADX floor for entry (ignored if require_adx=False)
+    require_volume: bool = True       # If True, only enter if volume > vol_surge_factor × Vol_SMA_20
+    vol_surge_factor: float = 1.5     # Volume surge multiplier
+    cooldown_bars: int = 20           # Bars to wait after stop-out before allowing re-entry
 
     # Analytics/logging
     analytics_uri: str = "./analytics"
@@ -425,7 +430,7 @@ class Backtester:
         self.data = data.copy()
 
         # Add indicators if they are missing, ensuring consistency with live bot
-        indicator_cols = [f"SMA_{p}" for p in self.cfg.sma_periods] + ["ATR", "RSI"]
+        indicator_cols = [f"SMA_{p}" for p in self.cfg.sma_periods] + ["ATR", "RSI", "ADX_14", "Vol_SMA_20"]
         if not set(indicator_cols).issubset(self.data.columns):
             self.data = TradingBot.add_indicators(
                 self.data,
@@ -439,6 +444,7 @@ class Backtester:
         self.realized_equity: float = float(initial_equity)   # Realized balance
         self.available_equity: float = float(initial_equity)  # Deployable after reserving notional
         self.position: Optional[Position] = None              # Active trade position (None if flat)
+        self._cooldown_remaining: int = 0                  # Bars until re-entry allowed after stop-out
 
         # Internal logs (lists → DataFrames at end of run to avoid concat warnings)
         self._trades: List[Dict[str, Any]] = []               # List of trade dicts
@@ -533,7 +539,21 @@ class Backtester:
             return False
         s, m, l = (row[f"SMA_{p}"] for p in self.cfg.sma_periods)
         rsi_ok = (row["RSI"] > 50) if self.cfg.require_rsi else True
-        return (s > m > l) and rsi_ok
+
+        # ADX trend-strength filter
+        adx = row.get("ADX_14", np.nan)
+        adx_ok = (not self.cfg.require_adx) or pd.isna(adx) or (adx > self.cfg.adx_threshold)
+
+        # Volume surge confirmation filter
+        vol = row.get("volume", np.nan)
+        vol_sma = row.get("Vol_SMA_20", np.nan)
+        vol_ok = (
+            (not self.cfg.require_volume)
+            or pd.isna(vol) or pd.isna(vol_sma) or vol_sma <= 0
+            or vol > self.cfg.vol_surge_factor * vol_sma
+        )
+
+        return (s > m > l) and rsi_ok and adx_ok and vol_ok
 
 
     def _update_trailing_stop(self, price: float, atr: float) -> None:
@@ -769,6 +789,12 @@ class Backtester:
         # === 1) Entry logic ===
         # If we are flat (no open position), check if we should enter long.
         if self.position is None:
+            # Enforce post-stop-out cooldown
+            if self._cooldown_remaining > 0:
+                self._cooldown_remaining -= 1
+                self._log_equity_point(ts)
+                return
+
             if self._entry_signal(i):
                 # Determine notional amount to allocate (risk_pct * equity OR fixed size).
                 notional = self._notional_for_entry(price)
@@ -807,6 +833,8 @@ class Backtester:
             self._log_trade("SELL", ts, price, self.position.quantity, self.position.stop)
             # Clear the open position.
             self.position = None
+            # Activate post-stop-out cooldown
+            self._cooldown_remaining = self.cfg.cooldown_bars
             # Record updated equity snapshot.
             self._log_equity_point(ts)
             return

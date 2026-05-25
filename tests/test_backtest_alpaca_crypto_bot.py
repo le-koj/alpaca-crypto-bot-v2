@@ -179,7 +179,7 @@ class TestBacktesterInit(unittest.TestCase):
         """
         df = build_ohlcv_series(n=260)
         bt = Backtester(df, initial_equity=1000.0, config=BacktestConfig(fixed_trade_size_usd=100))
-        for col in [f"SMA_{p}" for p in bt.cfg.sma_periods] + ["ATR", "RSI"]:
+        for col in [f"SMA_{p}" for p in bt.cfg.sma_periods] + ["ATR", "RSI", "ADX_14", "Vol_SMA_20"]:
             self.assertIn(col, bt.data.columns)
 
     def test_uses_existing_indicators_when_provided(self):
@@ -197,7 +197,7 @@ class TestBacktesterInit(unittest.TestCase):
             df, sma_periods=[20, 50, 200], atr_period=14, rsi_period=14
         )
         bt = Backtester(df_ind, initial_equity=1000.0, config=BacktestConfig(fixed_trade_size_usd=100))
-        for col in ["SMA_20", "SMA_50", "SMA_200", "ATR", "RSI"]:
+        for col in ["SMA_20", "SMA_50", "SMA_200", "ATR", "RSI", "ADX_14", "Vol_SMA_20"]:
             self.assertIn(col, bt.data.columns)
 
 
@@ -220,7 +220,7 @@ class TestBacktesterLogic(unittest.TestCase):
                 pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterLogic::test_warmup_no_trades_when_all_sma_nan -v
         """
         df = build_ohlcv_series(n=100)
-        cfg = BacktestConfig(fixed_trade_size_usd=100)
+        cfg = BacktestConfig(fixed_trade_size_usd=100, require_adx=False, require_volume=False)
         bt = Backtester(df, initial_equity=1000.0, config=cfg)
         res = bt.run()
         self.assertTrue(res.trades.empty)
@@ -247,6 +247,8 @@ class TestBacktesterLogic(unittest.TestCase):
             sma_periods=[20, 50, 200],
             atr_period=14,
             rsi_period=14,
+            require_adx=False,
+            require_volume=False,
         )
         bt = Backtester(df, initial_equity=1000.0, config=cfg)
         res = bt.run()
@@ -285,6 +287,8 @@ class TestBacktesterLogic(unittest.TestCase):
         cfg = BacktestConfig(
             risk_percentage=0.25,
             stop_multiplier=5.0,
+            require_adx=False,
+            require_volume=False,
         )
         bt = Backtester(df, initial_equity=1000.0, config=cfg)
         res = bt.run()
@@ -311,12 +315,123 @@ class TestBacktesterLogic(unittest.TestCase):
                 pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterLogic::test_require_rsi_toggle -v
         """
         df = build_ohlcv_series(n=260, step=0.001, spread=0.01)
-        cfg = BacktestConfig(fixed_trade_size_usd=100.0, stop_multiplier=5.0, require_rsi=False)
+        cfg = BacktestConfig(
+            fixed_trade_size_usd=100.0,
+            stop_multiplier=5.0,
+            require_rsi=False,
+            require_adx=False,
+            require_volume=False,
+        )
         bt = Backtester(df, initial_equity=1000.0, config=cfg)
         res = bt.run()
 
         self.assertTrue((res.trades["action"] == "BUY").any())
         self.assertEqual(len(res.equity_curve), len(df))
+
+    def test_volume_surge_filter(self):
+        """Verify that require_volume=True blocks entry when volume is flat, and allows entry when volume surges."""
+        # Scenario A: Flat volume
+        df_flat = build_ohlcv_series(n=260, step=0.002, spread=0.01)
+        cfg_flat = BacktestConfig(
+            fixed_trade_size_usd=100.0,
+            stop_multiplier=5.0,
+            require_rsi=False,
+            require_adx=False,
+            require_volume=True,
+            vol_surge_factor=1.5,
+        )
+        # Flat volume (50 constantly) -> no entry should occur
+        bt_flat = Backtester(df_flat, initial_equity=1000.0, config=cfg_flat)
+        res_flat = bt_flat.run()
+        self.assertTrue(res_flat.trades.empty)
+
+        # Scenario B: Surging volume
+        df_surge = build_ohlcv_series(n=260, step=0.002, spread=0.01)
+        # Induce a volume surge at the last few bars
+        df_surge.loc[df_surge.index[-5:], "volume"] = 500.0
+        bt_surge = Backtester(df_surge, initial_equity=1000.0, config=cfg_flat)
+        res_surge = bt_surge.run()
+        # Should now enter BUY
+        self.assertTrue((res_surge.trades["action"] == "BUY").any())
+
+    def test_adx_filter(self):
+        """Verify require_adx=True blocks entry when ADX <= 25, and allows entry when ADX > 25."""
+        df = build_ohlcv_series(n=260, step=0.002, spread=0.01)
+        # Precompute indicators with short windows to satisfy alignment
+        df_ind = TradingBot.add_indicators(
+            df, sma_periods=[20, 50, 200], atr_period=14, rsi_period=14
+        )
+        
+        cfg = BacktestConfig(
+            fixed_trade_size_usd=100.0,
+            stop_multiplier=5.0,
+            require_rsi=False,
+            require_adx=True,
+            adx_threshold=25.0,
+            require_volume=False,
+        )
+
+        # Low ADX -> block
+        df_low = df_ind.copy()
+        df_low["ADX_14"] = 10.0
+        bt_low = Backtester(df_low, initial_equity=1000.0, config=cfg)
+        res_low = bt_low.run()
+        self.assertTrue(res_low.trades.empty)
+
+        # High ADX -> entry
+        df_high = df_ind.copy()
+        df_high["ADX_14"] = 30.0
+        bt_high = Backtester(df_high, initial_equity=1000.0, config=cfg)
+        res_high = bt_high.run()
+        self.assertTrue((res_high.trades["action"] == "BUY").any())
+
+    def test_cooldown_filter(self):
+        """Verify cooldown_bars prevents immediate re-entry after a stop-out."""
+        idx = pd.date_range(start="2026-01-01", periods=100, freq="min", tz=UTC)
+        df = pd.DataFrame(index=idx)
+        # Setup prices: entry at 10.0, stop at 10 - 5 * 0.1 = 9.5
+        # Drop price at bar 5 to 9.0 to trigger stop-out
+        close = np.full(100, 10.0)
+        close[5] = 9.0
+        
+        df["close"] = close
+        df["open"] = close
+        df["high"] = close
+        df["low"] = close
+        df["volume"] = 100.0
+        df["symbol"] = "XRP/USD"
+        
+        # Add required indicator columns to bypass calculation and keep them constant/bullish
+        df["SMA_20"] = 11.0
+        df["SMA_50"] = 10.5
+        df["SMA_200"] = 10.0
+        df["ATR"] = 0.1
+        df["RSI"] = 60.0
+        df["ADX_14"] = 30.0
+        df["Vol_SMA_20"] = 50.0
+        
+        cfg = BacktestConfig(
+            fixed_trade_size_usd=100.0,
+            stop_multiplier=5.0,
+            sma_periods=[20, 50, 200],
+            require_rsi=True,
+            require_adx=True,
+            require_volume=True,
+            cooldown_bars=20,
+        )
+        bt = Backtester(df, initial_equity=1000.0, config=cfg)
+        res = bt.run()
+        
+        buys = res.trades[res.trades["action"] == "BUY"]
+        sells = res.trades[res.trades["action"] == "SELL"]
+        
+        # Should buy at bar 0
+        self.assertEqual(buys.iloc[0]["timestamp"], df.index[0])
+        # Should sell (stop-out) at bar 5
+        self.assertEqual(sells.iloc[0]["timestamp"], df.index[5])
+        
+        # Second buy should occur after cooldown (bar 5 + 20 + 1 = 26)
+        self.assertEqual(buys.iloc[1]["timestamp"], df.index[26])
 
 
 if __name__ == "__main__":

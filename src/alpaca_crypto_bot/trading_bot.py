@@ -162,6 +162,13 @@ class TradingBotConfig:
     stop_multiplier: float = 15.0  # ATR multiple
     risk_percentage: float = 0.001  # fraction of equity per trade
 
+    # Entry filter thresholds
+    adx_period: int = 14
+    adx_threshold: float = 25.0       # ADX must exceed this for entry (0 disables)
+    vol_sma_period: int = 20
+    vol_surge_factor: float = 1.5     # volume must exceed vol_surge_factor × Vol_SMA (0 disables)
+    cooldown_bars: int = 20           # bars to wait after a stop-out before re-entry
+
     # Data settings
     history_days_back: int = 365
     history_timeframe: TimeFrame = TimeFrame(amount=15, unit=TimeFrameUnit.Minute)  # matches your 3-min aggregation
@@ -384,6 +391,9 @@ class TradingBot:
 
         # Recover last state if an open position exists and logs present
         self._maybe_load_logs()
+
+        # Cooldown state: bars remaining before re-entry is allowed after a stop-out
+        self._cooldown_remaining: int = 0
 
     # ---------- Setup & Utilities ----------
 
@@ -725,6 +735,27 @@ class TradingBot:
         else:
             d["RSI"] = pd.Series(np.nan, index=d.index)
 
+        # ADX (trend strength)
+        adx_df = ta.adx(high=d["high"], low=d["low"], close=d["close"], length=14)
+        if adx_df is not None and not adx_df.empty:
+            adx_col = [c for c in adx_df.columns if c.startswith("ADX_")]
+            if adx_col:
+                d["ADX_14"] = adx_df[adx_col[0]]
+            else:
+                d["ADX_14"] = pd.Series(np.nan, index=d.index)
+        else:
+            d["ADX_14"] = pd.Series(np.nan, index=d.index)
+
+        # Volume SMA
+        if "volume" in d.columns:
+            vol_sma = ta.sma(d["volume"], length=20)
+            if vol_sma is not None:
+                d["Vol_SMA_20"] = vol_sma
+            else:
+                d["Vol_SMA_20"] = pd.Series(np.nan, index=d.index)
+        else:
+            d["Vol_SMA_20"] = pd.Series(np.nan, index=d.index)
+
         return d
 
     # ---------- Logging ----------
@@ -983,8 +1014,29 @@ class TradingBot:
 
         # No position, no orders -> evaluate entry
         if not positions and not open_orders:
+            # Decrement cooldown counter each bar
+            if self._cooldown_remaining > 0:
+                self._cooldown_remaining -= 1
+                print(f"[logic] cooldown: {self._cooldown_remaining} bars remaining")
+                return
+
             print("[logic] evaluating entry ...")
-            if (sma_s > sma_m > sma_l) and (rsi > 50):
+            adx = latest.get("ADX_14", np.nan)
+            vol = latest.get("volume", np.nan)
+            vol_sma = latest.get("Vol_SMA_20", np.nan)
+
+            # Gate 1: Triple SMA alignment + RSI momentum
+            sma_rsi_ok = (sma_s > sma_m > sma_l) and (rsi > 50)
+            # Gate 2: ADX trend strength (skip if threshold is 0 or ADX is NaN)
+            adx_ok = (pd.isna(adx) or self.cfg.adx_threshold <= 0 or adx > self.cfg.adx_threshold)
+            # Gate 3: Volume surge confirmation (skip if factor is 0 or data missing)
+            vol_ok = (
+                self.cfg.vol_surge_factor <= 0
+                or pd.isna(vol) or pd.isna(vol_sma) or vol_sma <= 0
+                or vol > self.cfg.vol_surge_factor * vol_sma
+            )
+
+            if sma_rsi_ok and adx_ok and vol_ok:
                 equity = self.get_account_equity()
                 trade_size_usd = equity * self.cfg.risk_percentage
                 qty = trade_size_usd / price_ask if price_ask > 0 else 0.0
@@ -997,7 +1049,7 @@ class TradingBot:
                     self.log_trade("BUY", self.cfg.symbol, price_ask, qty, stop_loss)
                     self.log_stoploss_change(stop_loss, self.cfg.symbol, qty, price_ask, price_ask)
                 return
-            print(f"[logic] no entry: SMA=({sma_s:.4f},{sma_m:.4f},{sma_l:.4f}) RSI={rsi:.2f}")
+            print(f"[logic] no entry: SMA=({sma_s:.4f},{sma_m:.4f},{sma_l:.4f}) RSI={rsi:.2f} ADX_14={adx if not pd.isna(adx) else 'N/A'} vol_ok={vol_ok}")
             return
 
         # Have a position (and no outstanding orders): manage trailing stop
@@ -1030,6 +1082,8 @@ class TradingBot:
                             new_equity = self.get_account_equity() + pnl
                             self.log_trade("SELL_SL", self.cfg.symbol, price_bid, sell_qty)
                             self.log_equity(pnl, new_equity)
+                            # Activate cooldown after stop-out
+                            self._cooldown_remaining = self.cfg.cooldown_bars
                 return
 
         print("[logic] no action")
