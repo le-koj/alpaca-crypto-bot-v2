@@ -99,8 +99,8 @@ class TradingBotConfig:
     timezone : str, default "America/New_York"
         IANA timezone used to compute the `start` time for historical bars.
 
-    sma_periods : List[int], default [20, 50, 200]
-        Windows for simple moving averages (short, medium, long).
+    donchian_length : int, default 20
+        Lookback window for the Donchian Channel upper band.
     atr_period : int, default 14
         Window for Average True Range.
     rsi_period : int, default 14
@@ -154,7 +154,7 @@ class TradingBotConfig:
     timezone: str = "America/New_York"
 
     # Indicators
-    sma_periods: List[int] = field(default_factory=lambda: [20, 50, 200])
+    donchian_length: int = 20  # Donchian Channel lookback window
     atr_period: int = 14
     rsi_period: int = 14
 
@@ -328,7 +328,7 @@ class TradingBot:
         LOG.info("startup", extra={
             "symbol": getattr(self.cfg, "symbol", "UNKNOWN"),
             "paper": getattr(self.cfg, "paper", True),
-            "sma_periods": getattr(self.cfg, "sma_periods", []),
+            "donchian_length": getattr(self.cfg, "donchian_length", 20),
             "atr_period": getattr(self.cfg, "atr_period", None),
             "rsi_period": getattr(self.cfg, "rsi_period", None),
             "stop_multiplier": self.cfg.stop_multiplier,
@@ -716,18 +716,18 @@ class TradingBot:
     @staticmethod
     def add_indicators(
         df: pd.DataFrame,
-        sma_periods: List[int],
+        donchian_length: int,
         atr_period: int,
         rsi_period: int,
     ) -> pd.DataFrame:
-        """Compute SMA/ATR/RSI indicators on a copy of `df` using pandas-ta.
+        """Compute Donchian/ATR/RSI indicators on a copy of `df` using pandas-ta.
 
         Parameters
         ----------
         df : pandas.DataFrame
             OHLCV table; must include 'high', 'low', 'close'.
-        sma_periods : list[int]
-            Rolling windows for SMAs; columns will be named `SMA_<period>`.
+        donchian_length : int
+            Lookback window for the Donchian Channel upper band.
         atr_period : int
             ATR rolling window.
         rsi_period : int
@@ -736,12 +736,12 @@ class TradingBot:
         Returns
         -------
         pandas.DataFrame
-            Copy of `df` with added columns: `SMA_<p>` for each period,
-            `ATR`, and `RSI`.
+            Copy of `df` with added columns: `DC_Upper`, `ATR`, `RSI`,
+            `ADX_14`, `Vol_SMA_20`, and `ATR_Percentile`.
 
         Notes
         -----
-        - This is a pure function (no side‑effects) and is shared with the backtester.
+        - This is a pure function (no side‐effects) and is shared with the backtester.
         - Uses pandas_ta for indicator calculations.
         """
         d = df.copy()
@@ -751,14 +751,16 @@ class TradingBot:
             if col in d.columns:
                 d[col] = pd.to_numeric(d[col], errors="coerce")
 
-        # SMAs
-        for p in sma_periods:
-            sma_series = ta.sma(d["close"], length=p)
-            if sma_series is not None:
-                sma_series.index = d.index
-                d[f"SMA_{p}"] = sma_series
+        # Donchian Channel (upper band)
+        dc_df = ta.donchian(d["high"], d["low"], lower_length=donchian_length, upper_length=donchian_length)
+        if dc_df is not None and not dc_df.empty:
+            dcu_col = f"DCU_{donchian_length}_{donchian_length}"
+            if dcu_col in dc_df.columns:
+                d["DC_Upper"] = dc_df[dcu_col]
             else:
-                d[f"SMA_{p}"] = pd.Series(np.nan, index=d.index)
+                d["DC_Upper"] = pd.Series(np.nan, index=d.index)
+        else:
+            d["DC_Upper"] = pd.Series(np.nan, index=d.index)
 
         # ATR
         atr_series = ta.atr(
@@ -1036,9 +1038,9 @@ class TradingBot:
         Logic
         -----
         - **Entry** (no open position, no open orders):
-            SMA_short > SMA_medium > SMA_long **and** RSI > 50 ⇒
+            Close breaks above prior bar's Donchian Upper Channel **and** RSI > 50 ⇒
             BUY with quantity = (account_equity × risk_percentage) / ask.
-            Initialize trailing stop at `ask − ATR × stop_multiplier`.
+            Initialize trailing stop at `ask − ATR × adaptive_stop_multiplier`.
         - **Manage** (have position, no open orders):
             Trail stop to `close − ATR × stop_multiplier` if higher than current stop.
             If current **bid ≤ stop**, SELL at bid and log realized PnL.
@@ -1111,7 +1113,6 @@ class TradingBot:
         price_ask = self.get_current_price(self.cfg.symbol, side="ASK")
         atr = latest["ATR"]
         rsi = latest["RSI"]
-        sma_s, sma_m, sma_l = (latest[f"SMA_{p}"] for p in self.cfg.sma_periods)
 
         positions = self.get_all_positions()
         open_orders = self.get_all_open_orders()
@@ -1129,8 +1130,10 @@ class TradingBot:
             vol = latest.get("volume", np.nan)
             vol_sma = latest.get("Vol_SMA_20", np.nan)
 
-            # Gate 1: Triple SMA alignment + RSI momentum
-            sma_rsi_ok = (sma_s > sma_m > sma_l) and (rsi > 50)
+            # Gate 1: Donchian Channel Breakout + RSI momentum
+            dc_upper_prev = data["DC_Upper"].iloc[-2] if len(data) >= 2 else np.nan
+            breakout_ok = (not pd.isna(dc_upper_prev)) and (latest["close"] > dc_upper_prev)
+            rsi_ok = (rsi > 50) if not pd.isna(rsi) else False
             # Gate 2: ADX trend strength (skip if threshold is 0; reject if NaN or below threshold)
             adx_ok = (self.cfg.adx_threshold <= 0 or (not pd.isna(adx) and adx > self.cfg.adx_threshold))
             # Gate 3: Volume surge confirmation (skip if factor is 0; reject if NaN or below surge)
@@ -1139,7 +1142,7 @@ class TradingBot:
                 or (not pd.isna(vol) and not pd.isna(vol_sma) and vol_sma > 0 and vol > self.cfg.vol_surge_factor * vol_sma)
             )
 
-            if sma_rsi_ok and adx_ok and vol_ok:
+            if breakout_ok and rsi_ok and adx_ok and vol_ok:
                 equity = self.get_account_equity()
                 trade_size_usd = equity * self.cfg.risk_percentage
                 qty = trade_size_usd / price_ask if price_ask > 0 else 0.0
@@ -1187,7 +1190,7 @@ class TradingBot:
                     self.log_trade("BUY", self.cfg.symbol, price_ask, qty, stop_loss)
                     self.log_stoploss_change(stop_loss, self.cfg.symbol, qty, price_ask, price_ask)
                 return
-            print(f"[logic] no entry: SMA=({sma_s:.4f},{sma_m:.4f},{sma_l:.4f}) RSI={rsi:.2f} ADX_14={adx if not pd.isna(adx) else 'N/A'} vol_ok={vol_ok}")
+            print(f"[logic] no entry: DC_Upper_prev={dc_upper_prev if not pd.isna(dc_upper_prev) else 'N/A'} close={latest['close']:.4f} RSI={rsi:.2f} ADX_14={adx if not pd.isna(adx) else 'N/A'} vol_ok={vol_ok}")
             return
 
         # Have a position (and no outstanding orders): manage trailing stop / TP
@@ -1373,7 +1376,7 @@ class TradingBot:
         if len(self.historical_df) <= lookback:
             self.historical_df = self.add_indicators(
                 self.historical_df,
-                sma_periods=self.cfg.sma_periods,
+                donchian_length=self.cfg.donchian_length,
                 atr_period=self.cfg.atr_period,
                 rsi_period=self.cfg.rsi_period,
             )
@@ -1382,13 +1385,14 @@ class TradingBot:
             slice_df = self.historical_df.tail(lookback)[["open", "high", "low", "close", "volume"]].copy()
             slice_df = self.add_indicators(
                 slice_df,
-                sma_periods=self.cfg.sma_periods,
+                donchian_length=self.cfg.donchian_length,
                 atr_period=self.cfg.atr_period,
                 rsi_period=self.cfg.rsi_period,
             )
             # Update indicator columns for the newest row only
             latest_idx = self.historical_df.index[-1]
-            indicator_cols = [f"SMA_{p}" for p in self.cfg.sma_periods] + [
+            indicator_cols = [
+                "DC_Upper",
                 "ATR",
                 "RSI",
                 "ADX_14",
@@ -1494,7 +1498,7 @@ class TradingBot:
         )
         self.historical_df = self.add_indicators(
             self.historical_df,
-            sma_periods=self.cfg.sma_periods,
+            donchian_length=self.cfg.donchian_length,
             atr_period=self.cfg.atr_period,
             rsi_period=self.cfg.rsi_period,
         )
@@ -1525,6 +1529,7 @@ if __name__ == "__main__":
         symbol_alt="XRPUSD",
         paper=True,
         risk_percentage=0.001,
+        donchian_length=20,
         stop_multiplier=15.0,
         bar_agg_minutes=15,
         history_timeframe=TimeFrame(amount=15, unit=TimeFrameUnit.Minute),

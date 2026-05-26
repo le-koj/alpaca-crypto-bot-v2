@@ -164,11 +164,11 @@ class TestTradingBotCore(unittest.TestCase):
         df = make_df(250)
         out = TradingBot.add_indicators(
             df,
-            sma_periods=[20, 50, 200],
+            donchian_length=20,
             atr_period=14,
             rsi_period=14,
         )
-        for col in ["SMA_20", "SMA_50", "SMA_200", "ATR", "RSI"]:
+        for col in ["DC_Upper", "ATR", "RSI"]:
             self.assertIn(col, out.columns)
         self.assertTrue(np.isfinite(out["RSI"].iloc[-1]))
 
@@ -399,7 +399,7 @@ class TestTradingLogic(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp()
         self.cfg = TradingBotConfig(
             logs_dir=self.tmpdir,
-            sma_periods=[5, 10, 20],
+            donchian_length=5,
             atr_period=3,
             rsi_period=3,
             stop_multiplier=5.0,
@@ -408,13 +408,13 @@ class TestTradingLogic(unittest.TestCase):
         )
 
     def _prime_history_with_bullish_indicators(self, bot: TradingBot) -> pd.DataFrame:
-        """Return indicator-enriched history with a bullish tail (SMA stack + RSI > 50).
+        """Return indicator-enriched history with a bullish tail (Donchian breakout + RSI > 50).
 
         Mutates the last ten closes into an uptrend so entry conditions are met
         when :meth:`TradingBot.trade_logic` runs.
 
         Args:
-            bot: Bot instance whose config supplies SMA/ATR/RSI parameters.
+            bot: Bot instance whose config supplies Donchian/ATR/RSI parameters.
 
         Returns:
             DataFrame with indicator columns suitable for ``trade_logic``.
@@ -423,12 +423,13 @@ class TestTradingLogic(unittest.TestCase):
             Used internally before ``asyncio.run(bot.trade_logic(hist))`` in entry tests.
         """
         df = make_df(60)
+        # Create a clear uptrend at the tail so close breaks above DC_Upper
         df.loc[df.index[-10]:, "close"] = np.linspace(2.0, 3.0, 10)
         df["open"] = df["close"] - 0.01
         df["high"] = df["close"] + 0.02
         df["low"] = df["close"] - 0.03
         with_ind = TradingBot.add_indicators(
-            df, bot.cfg.sma_periods, bot.cfg.atr_period, bot.cfg.rsi_period
+            df, bot.cfg.donchian_length, bot.cfg.atr_period, bot.cfg.rsi_period
         )
         return with_ind
 
@@ -512,7 +513,7 @@ class TestTradingLogic(unittest.TestCase):
         df["low"] = df["close"] - 0.03
 
         hist = TradingBot.add_indicators(
-            df, bot.cfg.sma_periods, bot.cfg.atr_period, bot.cfg.rsi_period
+            df, bot.cfg.donchian_length, bot.cfg.atr_period, bot.cfg.rsi_period
         )
 
         asyncio.run(bot.trade_logic(hist))
@@ -688,7 +689,7 @@ class TestTradingBotPhase4(AsyncTestCase):
         # Compute full indicators on the entire 1010 rows
         expected_df = bot.add_indicators(
             df_full,
-            sma_periods=cfg.sma_periods,
+            donchian_length=cfg.donchian_length,
             atr_period=cfg.atr_period,
             rsi_period=cfg.rsi_period,
         )
@@ -697,7 +698,7 @@ class TestTradingBotPhase4(AsyncTestCase):
         first_1000 = df_full.iloc[:1000].copy()
         bot.historical_df = bot.add_indicators(
             first_1000,
-            sma_periods=cfg.sma_periods,
+            donchian_length=cfg.donchian_length,
             atr_period=cfg.atr_period,
             rsi_period=cfg.rsi_period,
         )
@@ -707,7 +708,8 @@ class TestTradingBotPhase4(AsyncTestCase):
             row_df = df_full.iloc[[i]].copy()
             await bot._update_history(row_df)
 
-        indicator_cols = [f"SMA_{p}" for p in cfg.sma_periods] + [
+        indicator_cols = [
+            "DC_Upper",
             "ATR",
             "RSI",
             "ADX_14",

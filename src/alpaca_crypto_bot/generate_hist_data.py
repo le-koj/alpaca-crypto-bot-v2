@@ -154,23 +154,23 @@ class HistoricalBarsCSVGenerator:
     def add_indicators(
         self,
         df: pd.DataFrame,
-        sma_periods: list[int] | None = None,
+        donchian_length: int | None = None,
         atr_period: int | None = None,
         rsi_period: int | None = None,
         output_name: str | None = None,
     ) -> HistoricalCsvResult:
-        """Add pandas-ta SMA/ATR/RSI indicators and save a new CSV."""
+        """Add pandas-ta Donchian/ATR/RSI indicators and save a new CSV."""
         enriched = df.copy()
         self._require_ohlc(enriched)
 
-        sma_periods = sma_periods or self.cfg.sma_periods
+        donchian_length = donchian_length or self.cfg.donchian_length
         atr_period = atr_period or self.cfg.atr_period
         rsi_period = rsi_period or self.cfg.rsi_period
 
         # Use the exact same standardized calculation block shared across modules
         enriched = TradingBot.add_indicators(
             enriched,
-            sma_periods=sma_periods,
+            donchian_length=donchian_length,
             atr_period=atr_period,
             rsi_period=rsi_period,
         )

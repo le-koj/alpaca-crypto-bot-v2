@@ -34,6 +34,7 @@ def main():
     parser.add_argument("--ticker", type=str, default="SOL/USD", help="Symbol to backtest (e.g. SOL/USD, XRP/USD)")
     parser.add_argument("--days-back", type=int, default=365, help="Number of days of history to download")
     parser.add_argument("--initial-equity", type=float, default=100.0, help="Initial account equity")
+    parser.add_argument("--donchian-length", type=int, default=20, help="Donchian Channel lookback window (default: 20)")
     args = parser.parse_args()
 
     # Get historical bars (or load from CSV)
@@ -47,7 +48,7 @@ def main():
     df = bot.get_historical_bars(cfg_live.symbol, cfg_live.history_timeframe, days_back=args.days_back)
 
     bt_cfg = BacktestConfig(
-        sma_periods=[20, 50, 200],
+        donchian_length=args.donchian_length,
         atr_period=14,
         rsi_period=14,
         risk_percentage=0.001,         # dynamic sizing: 0.1% of equity per trade (matches live default)

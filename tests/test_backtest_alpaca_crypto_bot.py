@@ -179,7 +179,7 @@ class TestBacktesterInit(unittest.TestCase):
         """
         df = build_ohlcv_series(n=260)
         bt = Backtester(df, initial_equity=1000.0, config=BacktestConfig(fixed_trade_size_usd=100))
-        for col in [f"SMA_{p}" for p in bt.cfg.sma_periods] + ["ATR", "RSI", "ADX_14", "Vol_SMA_20"]:
+        for col in ["DC_Upper", "ATR", "RSI", "ADX_14", "Vol_SMA_20"]:
             self.assertIn(col, bt.data.columns)
 
     def test_uses_existing_indicators_when_provided(self):
@@ -194,10 +194,10 @@ class TestBacktesterInit(unittest.TestCase):
         """
         df = build_ohlcv_series(n=260)
         df_ind = TradingBot.add_indicators(
-            df, sma_periods=[20, 50, 200], atr_period=14, rsi_period=14
+            df, donchian_length=20, atr_period=14, rsi_period=14
         )
         bt = Backtester(df_ind, initial_equity=1000.0, config=BacktestConfig(fixed_trade_size_usd=100))
-        for col in ["SMA_20", "SMA_50", "SMA_200", "ATR", "RSI", "ADX_14", "Vol_SMA_20"]:
+        for col in ["DC_Upper", "ATR", "RSI", "ADX_14", "Vol_SMA_20"]:
             self.assertIn(col, bt.data.columns)
 
 
@@ -208,19 +208,13 @@ class TestBacktesterLogic(unittest.TestCase):
     length, summary metrics, risk-based sizing, and the ``require_rsi`` flag.
     """
 
-    def test_warmup_no_trades_when_all_sma_nan(self):
-        """Produce no trades when history is shorter than the longest SMA period.
+    def test_warmup_no_trades_when_history_shorter_than_donchian_length(self):
+        """Produce no trades when history is shorter than the donchian_length.
 
-        With default SMA periods ``[20, 50, 200]`` and only 100 bars, warmup blocks
-        entries; equity stays at ``initial_equity``.
-
-        Example:
-            Run only this test::
-
-                pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterLogic::test_warmup_no_trades_when_all_sma_nan -v
+        Warmup blocks entries; equity stays at ``initial_equity``.
         """
-        df = build_ohlcv_series(n=100)
-        cfg = BacktestConfig(fixed_trade_size_usd=100, require_adx=False, require_volume=False)
+        df = build_ohlcv_series(n=15, step=0.01, spread=0.01)
+        cfg = BacktestConfig(fixed_trade_size_usd=100, donchian_length=20, require_adx=False, require_volume=False)
         bt = Backtester(df, initial_equity=1000.0, config=cfg)
         res = bt.run()
         self.assertTrue(res.trades.empty)
@@ -240,11 +234,11 @@ class TestBacktesterLogic(unittest.TestCase):
 
                 pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterLogic::test_entry_and_stopout_with_trailing_stop -v
         """
-        df = build_ohlcv_series(n=362, add_drop_at=260, drop_to=1.50, step=0.002, spread=0.01)
+        df = build_ohlcv_series(n=362, add_drop_at=260, drop_to=1.50, step=0.01, spread=0.01)
         cfg = BacktestConfig(
             fixed_trade_size_usd=100.0,
             stop_multiplier=5.0,
-            sma_periods=[20, 50, 200],
+            donchian_length=20,
             atr_period=14,
             rsi_period=14,
             require_adx=False,
@@ -283,7 +277,7 @@ class TestBacktesterLogic(unittest.TestCase):
 
                 pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterLogic::test_risk_percentage_sizing_reserves_and_restores_equity -v
         """
-        df = build_ohlcv_series(n=300, add_drop_at=260, drop_to=1.50, step=0.002, spread=0.01)
+        df = build_ohlcv_series(n=300, add_drop_at=260, drop_to=1.50, step=0.01, spread=0.01)
         cfg = BacktestConfig(
             risk_percentage=0.25,
             stop_multiplier=5.0,
@@ -314,7 +308,7 @@ class TestBacktesterLogic(unittest.TestCase):
 
                 pytest tests/test_backtest_alpaca_crypto_bot.py::TestBacktesterLogic::test_require_rsi_toggle -v
         """
-        df = build_ohlcv_series(n=260, step=0.001, spread=0.01)
+        df = build_ohlcv_series(n=260, step=0.01, spread=0.01)
         cfg = BacktestConfig(
             fixed_trade_size_usd=100.0,
             stop_multiplier=5.0,
@@ -331,7 +325,7 @@ class TestBacktesterLogic(unittest.TestCase):
     def test_volume_surge_filter(self):
         """Verify that require_volume=True blocks entry when volume is flat, and allows entry when volume surges."""
         # Scenario A: Flat volume
-        df_flat = build_ohlcv_series(n=260, step=0.002, spread=0.01)
+        df_flat = build_ohlcv_series(n=260, step=0.01, spread=0.01)
         cfg_flat = BacktestConfig(
             fixed_trade_size_usd=100.0,
             stop_multiplier=5.0,
@@ -346,7 +340,7 @@ class TestBacktesterLogic(unittest.TestCase):
         self.assertTrue(res_flat.trades.empty)
 
         # Scenario B: Surging volume
-        df_surge = build_ohlcv_series(n=260, step=0.002, spread=0.01)
+        df_surge = build_ohlcv_series(n=260, step=0.01, spread=0.01)
         # Induce a volume surge at the last few bars
         df_surge.loc[df_surge.index[-5:], "volume"] = 500.0
         bt_surge = Backtester(df_surge, initial_equity=1000.0, config=cfg_flat)
@@ -356,10 +350,10 @@ class TestBacktesterLogic(unittest.TestCase):
 
     def test_adx_filter(self):
         """Verify require_adx=True blocks entry when ADX <= 25, and allows entry when ADX > 25."""
-        df = build_ohlcv_series(n=260, step=0.002, spread=0.01)
+        df = build_ohlcv_series(n=260, step=0.01, spread=0.01)
         # Precompute indicators with short windows to satisfy alignment
         df_ind = TradingBot.add_indicators(
-            df, sma_periods=[20, 50, 200], atr_period=14, rsi_period=14
+            df, donchian_length=20, atr_period=14, rsi_period=14
         )
         
         cfg = BacktestConfig(
@@ -402,9 +396,8 @@ class TestBacktesterLogic(unittest.TestCase):
         df["symbol"] = "XRP/USD"
         
         # Add required indicator columns to bypass calculation and keep them constant/bullish
-        df["SMA_20"] = 11.0
-        df["SMA_50"] = 10.5
-        df["SMA_200"] = 10.0
+        # DC_Upper set below close so breakout fires: close[i] > DC_Upper[i-1]
+        df["DC_Upper"] = 9.5
         df["ATR"] = 0.1
         df["RSI"] = 60.0
         df["ADX_14"] = 30.0
@@ -415,7 +408,7 @@ class TestBacktesterLogic(unittest.TestCase):
         cfg = BacktestConfig(
             fixed_trade_size_usd=100.0,
             stop_multiplier=5.0,
-            sma_periods=[20, 50, 200],
+            donchian_length=20,
             require_rsi=True,
             require_adx=True,
             require_volume=True,
@@ -427,8 +420,8 @@ class TestBacktesterLogic(unittest.TestCase):
         buys = res.trades[res.trades["action"] == "BUY"]
         sells = res.trades[res.trades["action"] == "SELL"]
         
-        # Should buy at bar 0
-        self.assertEqual(buys.iloc[0]["timestamp"], df.index[0])
+        # Should buy at bar 1
+        self.assertEqual(buys.iloc[0]["timestamp"], df.index[1])
         # Should sell (stop-out) at bar 5
         self.assertEqual(sells.iloc[0]["timestamp"], df.index[5])
         
@@ -447,10 +440,8 @@ class TestBacktesterLogic(unittest.TestCase):
         df["volume"] = 100.0
         df["symbol"] = "XRP/USD"
         
-        # Bullish indicator stack to trigger entry
-        df["SMA_20"] = 11.0
-        df["SMA_50"] = 10.5
-        df["SMA_200"] = 10.0
+        # Bullish indicator stack to trigger entry (DC_Upper below close for breakout)
+        df["DC_Upper"] = 9.5
         df["ATR"] = 1.0
         df["RSI"] = 60.0
         df["ADX_14"] = 30.0
@@ -489,8 +480,8 @@ class TestBacktesterLogic(unittest.TestCase):
         idx = pd.date_range(start="2026-01-01", periods=10, freq="min", tz=UTC)
         df = pd.DataFrame(index=idx)
         # Entry price: 10.0. ATR = 0.2. stop_mult = 5.0. Stop = 10 - 5*0.2 = 9.0.
-        # R = 1.0.
-        close = [10.0, 11.1, 12.1, 9.9, 9.9, 9.9, 9.9, 9.9, 9.9, 9.9]
+        # R = 1.0. Prepended 9.0 price to shift breakout entry to bar 1 (where close = 10.0).
+        close = [9.0, 10.0, 11.1, 12.1, 9.9, 9.9, 9.9, 9.9, 9.9, 9.9]
         df["close"] = close
         df["open"] = close
         df["high"] = close
@@ -498,9 +489,7 @@ class TestBacktesterLogic(unittest.TestCase):
         df["volume"] = 100.0
         df["symbol"] = "XRP/USD"
         
-        df["SMA_20"] = 11.0
-        df["SMA_50"] = 10.5
-        df["SMA_200"] = 10.0
+        df["DC_Upper"] = 9.5
         df["ATR"] = 0.2
         df["RSI"] = 60.0
         df["ADX_14"] = 30.0
@@ -551,9 +540,7 @@ class TestBacktesterLogic(unittest.TestCase):
         df["volume"] = 100.0
         df["symbol"] = "XRP/USD"
         
-        df["SMA_20"] = 11.0
-        df["SMA_50"] = 10.5
-        df["SMA_200"] = 10.0
+        df["DC_Upper"] = 9.5
         df["ATR"] = 0.5
         df["RSI"] = 60.0
         df["ADX_14"] = 30.0

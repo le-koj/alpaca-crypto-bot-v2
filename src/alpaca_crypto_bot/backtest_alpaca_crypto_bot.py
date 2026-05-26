@@ -5,7 +5,7 @@ backtest_alpaca_crypto_bot.py
 Backtesting engine for the Alpaca Crypto Trading Bot.
 
 This module implements a class-based backtester (`Backtester`) that
-simulates trades using the same **SMA/ATR/RSI crossover with trailing
+simulates trades using the same **Donchian Channel Breakout with trailing
 stop-loss strategy** defined in the live trading bot
 (:mod:`alpaca_crypto_bot.trading_bot`). By sharing indicator calculations
 directly with the live bot via :meth:`TradingBot.add_indicators`, the
@@ -46,7 +46,7 @@ Typical Usage
 
     # 2. Configure the backtester (choose ONE sizing method)
     bt_cfg = BacktestConfig(
-        sma_periods=[20, 50, 200],
+        donchian_length=20,
         atr_period=14,
         rsi_period=14,
         stop_multiplier=15.0,
@@ -120,13 +120,9 @@ class BacktestConfig:
     reproducible and configurable without hard-coding parameters.
 
     Attributes:
-        sma_periods (List[int]):
-            Periods (window sizes) for calculating simple moving averages (SMAs).
-            The convention is ``[short, medium, long]`` where:
-                - Short SMA = fast trend filter
-                - Medium SMA = intermediate filter
-                - Long SMA = slow baseline trend filter
-            Default is ``[20, 50, 200]``.
+        donchian_length (int):
+            Lookback window for the Donchian Channel upper band.
+            Default is ``20``.
 
         atr_period (int):
             Number of bars used to compute the Average True Range (ATR).
@@ -168,7 +164,7 @@ class BacktestConfig:
 
     Example:
         >>> cfg = BacktestConfig(
-        ...     sma_periods=[10, 30, 100],
+        ...     donchian_length=20,
         ...     atr_period=14,
         ...     rsi_period=14,
         ...     stop_multiplier=12.0,
@@ -180,7 +176,7 @@ class BacktestConfig:
     """
 
     # Indicator configuration
-    sma_periods: List[int] = field(default_factory=lambda: [20, 50, 200])
+    donchian_length: int = 20  # Donchian Channel lookback window
     atr_period: int = 14
     rsi_period: int = 14
 
@@ -432,11 +428,11 @@ class Backtester:
         self.data = data.copy()
 
         # Add indicators if they are missing, ensuring consistency with live bot
-        indicator_cols = [f"SMA_{p}" for p in self.cfg.sma_periods] + ["ATR", "RSI", "ADX_14", "Vol_SMA_20", "ATR_Percentile"]
+        indicator_cols = ["DC_Upper", "ATR", "RSI", "ADX_14", "Vol_SMA_20", "ATR_Percentile"]
         if not set(indicator_cols).issubset(self.data.columns):
             self.data = TradingBot.add_indicators(
                 self.data,
-                sma_periods=self.cfg.sma_periods,
+                donchian_length=self.cfg.donchian_length,
                 atr_period=self.cfg.atr_period,
                 rsi_period=self.cfg.rsi_period,
             )
@@ -483,7 +479,7 @@ class Backtester:
         LOG.info(
             "bt_startup",
             extra={
-                "sma_periods": self.cfg.sma_periods,
+                "donchian_length": self.cfg.donchian_length,
                 "atr_period": self.cfg.atr_period,
                 "rsi_period": self.cfg.rsi_period,
                 "stop_multiplier": self.cfg.stop_multiplier,
@@ -530,26 +526,32 @@ class Backtester:
         """Determine whether the strategy should enter long at bar ``i``.
 
         Conditions:
-            1. Indicators at bar ``i`` are non-NaN (all SMAs, ATR, RSI).
-            2. SMA crossover: ``SMA_short > SMA_medium > SMA_long``.
+            1. Indicators at bar ``i`` are non-NaN (DC_Upper, ATR, RSI).
+            2. Donchian breakout: ``close[i] > DC_Upper[i-1]`` (price exceeds prior bar's upper channel).
             3. (Optional) RSI filter: ``RSI > 50`` if `require_rsi=True`.
+            4. (Optional) ADX filter: ``ADX > threshold`` if `require_adx=True`.
+            5. (Optional) Volume filter: ``volume > factor * Vol_SMA_20`` if `require_volume=True`.
 
         Args:
             i (int): Row index into ``self.data``.
 
         Returns:
             bool: ``True`` if the entry criteria are satisfied, else ``False``.
-
-        Notes:
-            - This reads indicator values already present in ``self.data``.
-              The dataset should be precomputed (or constructed) to include
-              the same indicator definitions as production.
         """
         row = self.data.iloc[i]
         # Avoid NaNs during warmup
-        if any(pd.isna(row[f"SMA_{p}"]) for p in self.cfg.sma_periods) or pd.isna(row["RSI"]) or pd.isna(row["ATR"]):
+        if pd.isna(row.get("DC_Upper", np.nan)) or pd.isna(row["RSI"]) or pd.isna(row["ATR"]):
             return False
-        s, m, l = (row[f"SMA_{p}"] for p in self.cfg.sma_periods)
+
+        # Gate 1: Donchian Channel breakout — current close exceeds prior bar's upper band
+        if i < 1:
+            return False
+        dc_upper_prev = self.data["DC_Upper"].iloc[i - 1]
+        if pd.isna(dc_upper_prev):
+            return False
+        breakout_ok = row["close"] > dc_upper_prev
+
+        # RSI momentum filter
         rsi_ok = (row["RSI"] > 50) if self.cfg.require_rsi else True
 
         # ADX trend-strength filter
@@ -564,7 +566,7 @@ class Backtester:
             or (not pd.isna(vol) and not pd.isna(vol_sma) and vol_sma > 0 and vol > self.cfg.vol_surge_factor * vol_sma)
         )
 
-        return (s > m > l) and rsi_ok and adx_ok and vol_ok
+        return breakout_ok and rsi_ok and adx_ok and vol_ok
 
 
     def _update_trailing_stop(self, price: float, atr: float) -> None:
