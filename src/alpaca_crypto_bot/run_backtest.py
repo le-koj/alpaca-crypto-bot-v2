@@ -46,15 +46,15 @@ def main():
     bot = TradingBot(config=cfg_live)
     df = bot.get_historical_bars(cfg_live.symbol, cfg_live.history_timeframe, days_back=args.days_back)
 
-    # Configure backtest (pick ONE sizing method)
     bt_cfg = BacktestConfig(
         sma_periods=[20, 50, 200],
         atr_period=14,
         rsi_period=14,
-        stop_multiplier=15.0,
         risk_percentage=0.009,         # dynamic sizing: 0.1% of equity per trade (matches live default)
         require_adx=True,
+        adx_threshold=30.0,
         require_volume=True,
+        vol_surge_factor=1.2,
         cooldown_bars=20,
         analytics_uri="./analytics",  # or "s3://my-bucket/alpaca"
     )
