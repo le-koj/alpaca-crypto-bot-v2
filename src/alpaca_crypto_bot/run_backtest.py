@@ -53,6 +53,9 @@ def main():
         rsi_period=14,
         stop_multiplier=15.0,
         risk_percentage=0.009,         # dynamic sizing: 0.1% of equity per trade (matches live default)
+        require_adx=True,
+        require_volume=True,
+        cooldown_bars=20,
         analytics_uri="./analytics",  # or "s3://my-bucket/alpaca"
     )
 
