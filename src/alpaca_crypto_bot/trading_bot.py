@@ -81,7 +81,7 @@ from alpaca.common.exceptions import APIError
 
 from alpaca_crypto_bot.logging_setup import LOG, get_logger
 #from alpaca_crypto_bot.parquet_sink import ParquetSink
-from alpaca_crypto_bot.parquet_sink import BufferedParquetSink, BufferedParquetSinkConfig
+from alpaca_crypto_bot.parquet_sink import SafeBufferedParquetSink, BufferedParquetSinkConfig
 
 
 @dataclass
@@ -309,7 +309,7 @@ class TradingBot:
         # Initialize logger and sink
         get_logger().setLevel(getattr(logging, self.cfg.log_level.upper(), logging.INFO))
         # Create Parquet sink (buffered)
-        self.sink = BufferedParquetSink(
+        self.sink = SafeBufferedParquetSink(
             BufferedParquetSinkConfig(
                 base_uri=self.cfg.analytics_uri,
                 make_dirs=True,
@@ -857,10 +857,11 @@ class TradingBot:
                 "trades",
                 {
                     "action": action, "symbol": symbol,
-                    "price": float(price), "quantity": float(quantity),
-                    "stop_loss": (float(stop_loss) if stop_loss is not None else None),
+                    "price": price, "quantity": quantity,
+                    "stop_loss": stop_loss,
                 },
                 ts.to_pydatetime(),
+                symbol,
             )
         except Exception as e:
             LOG.error("parquet_write_error", extra={"dataset": "trades", "message": str(e)})
@@ -893,8 +894,9 @@ class TradingBot:
         try:
             self.sink.write(
                 "equity",
-                {"equity_change": float(equity_change), "total_equity": float(total_equity)},
+                {"equity_change": equity_change, "total_equity": total_equity},
                 ts.to_pydatetime(),
+                self.cfg.symbol,
             )
         except Exception as e:
             LOG.error("parquet_write_error", extra={"dataset": "equity", "message": str(e)})
@@ -952,11 +954,12 @@ class TradingBot:
             self.sink.write(
                 "stop_updates",
                 {
-                    "stop_loss": float(stop_loss), "symbol": symbol,
-                    "quantity": float(quantity), "cost": float(cost),
-                    "new_price": float(new_price),
+                    "stop_loss": stop_loss, "symbol": symbol,
+                    "quantity": quantity, "cost": cost,
+                    "new_price": new_price,
                 },
                 ts.to_pydatetime(),
+                symbol,
             )
         except Exception as e:
             LOG.error("parquet_write_error", extra={"dataset": "stop_updates", "message": str(e)})

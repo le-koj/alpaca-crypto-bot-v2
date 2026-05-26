@@ -103,7 +103,7 @@ import pandas as pd
 #       __init__.py -> exports TradingBot, TradingBotConfig
 #       trading_bot.py
 from alpaca_crypto_bot import TradingBot
-from alpaca_crypto_bot.parquet_sink import BufferedParquetSink, BufferedParquetSinkConfig
+from alpaca_crypto_bot.parquet_sink import SafeBufferedParquetSink, BufferedParquetSinkConfig
 from alpaca_crypto_bot.logging_setup import LOG
 
 
@@ -427,6 +427,11 @@ class Backtester:
         # Work on a copy to avoid modifying the caller's data in place
         self.data = data.copy()
 
+        # Resolve symbol from data or default to UNKNOWN
+        self.symbol = "UNKNOWN"
+        if "symbol" in self.data.columns:
+            self.symbol = str(self.data["symbol"].iloc[0])
+
         # Add indicators if they are missing, ensuring consistency with live bot
         indicator_cols = ["DC_Upper", "ATR", "RSI", "ADX_14", "Vol_SMA_20", "ATR_Percentile"]
         if not set(indicator_cols).issubset(self.data.columns):
@@ -459,7 +464,7 @@ class Backtester:
         self._equity_curve: List[Tuple[pd.Timestamp, float]] = []  # Equity snapshots
 
         # Buffered Parquet sink for backtest analytics
-        self.sink = BufferedParquetSink(
+        self.sink = SafeBufferedParquetSink(
                 BufferedParquetSinkConfig(
                     base_uri=self.cfg.analytics_uri,
                     make_dirs=True,
@@ -636,21 +641,21 @@ class Backtester:
         rec = {
             "action": action,
             "timestamp": pd.to_datetime(ts),                     # keep tz if present
-            "price": float(price),
-            "quantity": float(qty),
-            "stop": (float(stop) if stop is not None else np.nan),
-            "realized_equity": float(self.realized_equity),
-            "available_equity": float(self.available_equity),
+            "price": price,
+            "quantity": qty,
+            "stop": (stop if stop is not None else np.nan),
+            "realized_equity": self.realized_equity,
+            "available_equity": self.available_equity,
         }
 
         # Emit structured log for quick visibility in stdout (Render/CI)
         LOG.info("bt_trade_event", extra={
             "action": rec["action"],
-            "price": rec["price"],
-            "quantity": rec["quantity"],
+            "price": float(rec["price"]),
+            "quantity": float(rec["quantity"]),
             "stop": (None if np.isnan(rec["stop"]) else float(rec["stop"])),
-            "realized_equity": rec["realized_equity"],
-            "available_equity": rec["available_equity"],
+            "realized_equity": float(rec["realized_equity"]),
+            "available_equity": float(rec["available_equity"]),
         })
 
         # Persist one row into Parquet (append-only, date-partitioned)
@@ -661,11 +666,12 @@ class Backtester:
                     "action": rec["action"],
                     "price": rec["price"],
                     "quantity": rec["quantity"],
-                    "stop": (None if np.isnan(rec["stop"]) else float(rec["stop"])),
+                    "stop": (None if np.isnan(rec["stop"]) else rec["stop"]),
                     "realized_equity": rec["realized_equity"],
                     "available_equity": rec["available_equity"],
                 },
                 rec["timestamp"].to_pydatetime(),  # Parquet sink expects native datetime
+                self.symbol,
             )
         except Exception as e:
             # Never crash a backtest on analytics persistence
@@ -724,8 +730,9 @@ class Backtester:
             try:
                 self.sink.write(
                     "bt_equity",
-                    {"equity": float(self.realized_equity), "dupe": True},
+                    {"equity": self.realized_equity, "dupe": True},
                     norm_ts.to_pydatetime(),
+                    self.symbol,
                 )
             except Exception as e:
                 LOG.error("parquet_write_error", extra={"dataset": "bt_equity", "message": str(e)})
@@ -740,8 +747,9 @@ class Backtester:
         try:
             self.sink.write(
                 "bt_equity",
-                {"equity": float(self.realized_equity)},
+                {"equity": self.realized_equity, "dupe": False},
                 norm_ts.to_pydatetime(),
+                self.symbol,
             )
         except Exception as e:
             # Do not crash the backtest; log the error for investigation
