@@ -1358,16 +1358,47 @@ class TradingBot:
         pandas.DataFrame
             Updated historical buffer (with indicators) including the appended bar.
         """
+        # 1. Concatenate new bar
         if self.historical_df is None:
             self.historical_df = new_bar_df
         else:
             self.historical_df = pd.concat([self.historical_df, new_bar_df])
-        self.historical_df = self.add_indicators(
-            self.historical_df,
-            sma_periods=self.cfg.sma_periods,
-            atr_period=self.cfg.atr_period,
-            rsi_period=self.cfg.rsi_period,
-        )
+
+        # 2. Cap historical buffer to 1,000 rows
+        if len(self.historical_df) > 1000:
+            self.historical_df = self.historical_df.iloc[-1000:]
+
+        # 3. Calculate indicators incrementally using trailing lookback slice
+        lookback = 300
+        if len(self.historical_df) <= lookback:
+            self.historical_df = self.add_indicators(
+                self.historical_df,
+                sma_periods=self.cfg.sma_periods,
+                atr_period=self.cfg.atr_period,
+                rsi_period=self.cfg.rsi_period,
+            )
+        else:
+            # Slice only OHLCV columns for lookback
+            slice_df = self.historical_df.tail(lookback)[["open", "high", "low", "close", "volume"]].copy()
+            slice_df = self.add_indicators(
+                slice_df,
+                sma_periods=self.cfg.sma_periods,
+                atr_period=self.cfg.atr_period,
+                rsi_period=self.cfg.rsi_period,
+            )
+            # Update indicator columns for the newest row only
+            latest_idx = self.historical_df.index[-1]
+            indicator_cols = [f"SMA_{p}" for p in self.cfg.sma_periods] + [
+                "ATR",
+                "RSI",
+                "ADX_14",
+                "Vol_SMA_20",
+                "ATR_Percentile",
+            ]
+            for col in indicator_cols:
+                if col in slice_df.columns:
+                    self.historical_df.loc[latest_idx, col] = slice_df.loc[latest_idx, col]
+
         print(self.historical_df.tail(5)) # print new historical df with indicators
         return self.historical_df
 

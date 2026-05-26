@@ -622,5 +622,116 @@ class TestRunBootSequence(AsyncTestCase):
         m_stream.assert_called_once()
 
 
+class TestTradingBotPhase4(AsyncTestCase):
+    """Tests for Phase 4: Bounded historical buffer and incremental indicators."""
+
+    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_SECRET_KEY": "secret"})
+    @mock.patch(f"{TARGET}.CryptoDataStream")
+    @mock.patch(f"{TARGET}.TradingStream")
+    @mock.patch(f"{TARGET}.CryptoHistoricalDataClient")
+    @mock.patch(f"{TARGET}.TradingClient")
+    async def test_bounded_historical_df_cap(
+        self, m_trading_client, m_hist_client, m_trade_stream, m_crypto_stream
+    ):
+        """Verify that self.historical_df caps at 1000 rows and older rows slide off."""
+        cfg = TradingBotConfig(logs_dir=tempfile.mkdtemp())
+        bot = TradingBot(config=cfg)
+
+        # Create a series of 1050 bars
+        dates = pd.date_range(start="2026-01-01", periods=1050, freq="3min", tz=UTC)
+        df_full = pd.DataFrame(index=dates)
+        df_full["open"] = np.linspace(10.0, 20.0, 1050)
+        df_full["high"] = df_full["open"] + 0.1
+        df_full["low"] = df_full["open"] - 0.1
+        df_full["close"] = df_full["open"] + 0.05
+        df_full["volume"] = 100.0
+        df_full["symbol"] = cfg.symbol
+
+        # Feed the first 999 bars one by one
+        for i in range(999):
+            row_df = df_full.iloc[[i]]
+            await bot._update_history(row_df)
+        self.assertEqual(len(bot.historical_df), 999)
+
+        # Feed 1000th bar -> length is 1000
+        await bot._update_history(df_full.iloc[[999]])
+        self.assertEqual(len(bot.historical_df), 1000)
+
+        # Feed 1001st bar -> length remains 1000, first bar is discarded
+        await bot._update_history(df_full.iloc[[1000]])
+        self.assertEqual(len(bot.historical_df), 1000)
+        self.assertEqual(bot.historical_df.index[0], dates[1])
+        self.assertEqual(bot.historical_df.index[-1], dates[1000])
+
+    @mock.patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_SECRET_KEY": "secret"})
+    @mock.patch(f"{TARGET}.CryptoDataStream")
+    @mock.patch(f"{TARGET}.TradingStream")
+    @mock.patch(f"{TARGET}.CryptoHistoricalDataClient")
+    @mock.patch(f"{TARGET}.TradingClient")
+    async def test_incremental_indicator_identity(
+        self, m_trading_client, m_hist_client, m_trade_stream, m_crypto_stream
+    ):
+        """Verify that incremental indicators match full computation identically."""
+        cfg = TradingBotConfig(logs_dir=tempfile.mkdtemp())
+        bot = TradingBot(config=cfg)
+
+        # Create 1010 bars of data
+        dates = pd.date_range(start="2026-01-01", periods=1010, freq="3min", tz=UTC)
+        df_full = pd.DataFrame(index=dates)
+        df_full["close"] = 10.0 + np.sin(np.linspace(0, 50, 1010)) * 2.0
+        df_full["open"] = df_full["close"]
+        df_full["high"] = df_full["close"] + 0.1
+        df_full["low"] = df_full["close"] - 0.1
+        df_full["volume"] = 100.0 + np.cos(np.linspace(0, 50, 1010)) * 20.0
+        df_full["symbol"] = cfg.symbol
+
+        # Compute full indicators on the entire 1010 rows
+        expected_df = bot.add_indicators(
+            df_full,
+            sma_periods=cfg.sma_periods,
+            atr_period=cfg.atr_period,
+            rsi_period=cfg.rsi_period,
+        )
+
+        # Seed the bot's history with the first 1000 rows, calculated fully
+        first_1000 = df_full.iloc[:1000].copy()
+        bot.historical_df = bot.add_indicators(
+            first_1000,
+            sma_periods=cfg.sma_periods,
+            atr_period=cfg.atr_period,
+            rsi_period=cfg.rsi_period,
+        )
+
+        # Feed the remaining 10 rows one-by-one through the incremental engine
+        for i in range(1000, 1010):
+            row_df = df_full.iloc[[i]].copy()
+            await bot._update_history(row_df)
+
+        indicator_cols = [f"SMA_{p}" for p in cfg.sma_periods] + [
+            "ATR",
+            "RSI",
+            "ADX_14",
+            "Vol_SMA_20",
+            "ATR_Percentile",
+        ]
+
+        expected_slice = expected_df.iloc[10:1010]
+        bot_slice = bot.historical_df
+
+        self.assertTrue(expected_slice.index.equals(bot_slice.index))
+
+        # Check values with a strict floating point tolerance of 1e-5 (accounting for Wilder's warmup decay)
+        for col in indicator_cols:
+            expected_vals = expected_slice[col].values
+            bot_vals = bot_slice[col].values
+            np.testing.assert_allclose(
+                bot_vals,
+                expected_vals,
+                rtol=1e-5,
+                atol=1e-5,
+                err_msg=f"Discrepancy found in column {col}"
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
