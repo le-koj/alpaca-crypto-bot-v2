@@ -50,7 +50,7 @@ def main():
         sma_periods=[20, 50, 200],
         atr_period=14,
         rsi_period=14,
-        risk_percentage=0.009,         # dynamic sizing: 0.1% of equity per trade (matches live default)
+        risk_percentage=0.001,         # dynamic sizing: 0.1% of equity per trade (matches live default)
         require_adx=True,
         adx_threshold=30.0,
         require_volume=True,
