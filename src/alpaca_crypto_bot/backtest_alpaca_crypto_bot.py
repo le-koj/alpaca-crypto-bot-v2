@@ -554,15 +554,14 @@ class Backtester:
 
         # ADX trend-strength filter
         adx = row.get("ADX_14", np.nan)
-        adx_ok = (not self.cfg.require_adx) or pd.isna(adx) or (adx > self.cfg.adx_threshold)
+        adx_ok = (not self.cfg.require_adx) or (not pd.isna(adx) and adx > self.cfg.adx_threshold)
 
         # Volume surge confirmation filter
         vol = row.get("volume", np.nan)
         vol_sma = row.get("Vol_SMA_20", np.nan)
         vol_ok = (
             (not self.cfg.require_volume)
-            or pd.isna(vol) or pd.isna(vol_sma) or vol_sma <= 0
-            or vol > self.cfg.vol_surge_factor * vol_sma
+            or (not pd.isna(vol) and not pd.isna(vol_sma) and vol_sma > 0 and vol > self.cfg.vol_surge_factor * vol_sma)
         )
 
         return (s > m > l) and rsi_ok and adx_ok and vol_ok

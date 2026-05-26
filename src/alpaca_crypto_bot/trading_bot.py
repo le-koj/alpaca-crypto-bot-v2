@@ -1131,13 +1131,12 @@ class TradingBot:
 
             # Gate 1: Triple SMA alignment + RSI momentum
             sma_rsi_ok = (sma_s > sma_m > sma_l) and (rsi > 50)
-            # Gate 2: ADX trend strength (skip if threshold is 0 or ADX is NaN)
-            adx_ok = (pd.isna(adx) or self.cfg.adx_threshold <= 0 or adx > self.cfg.adx_threshold)
-            # Gate 3: Volume surge confirmation (skip if factor is 0 or data missing)
+            # Gate 2: ADX trend strength (skip if threshold is 0; reject if NaN or below threshold)
+            adx_ok = (self.cfg.adx_threshold <= 0 or (not pd.isna(adx) and adx > self.cfg.adx_threshold))
+            # Gate 3: Volume surge confirmation (skip if factor is 0; reject if NaN or below surge)
             vol_ok = (
                 self.cfg.vol_surge_factor <= 0
-                or pd.isna(vol) or pd.isna(vol_sma) or vol_sma <= 0
-                or vol > self.cfg.vol_surge_factor * vol_sma
+                or (not pd.isna(vol) and not pd.isna(vol_sma) and vol_sma > 0 and vol > self.cfg.vol_surge_factor * vol_sma)
             )
 
             if sma_rsi_ok and adx_ok and vol_ok:
