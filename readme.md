@@ -4,7 +4,7 @@ An algorithmic crypto trading bot built with the Alpaca API
  for live and paper trading.
 Features include:
 
-📈 SMA / ATR / RSI strategy with trailing stop-loss (powered by `pandas-ta` standard calculations).
+📈 Donchian Channel Breakout / ATR / RSI strategy with trailing stop-loss (powered by `pandas-ta` standard calculations).
 
 🪙 Paper trading (safe by default) or live trading with real Alpaca accounts.
 
@@ -84,7 +84,7 @@ The bot:
 
 Loads historical bars.
 
-Adds indicators (SMA, ATR, RSI).
+Adds indicators (Donchian Channel, ATR, RSI, ADX).
 
 Streams live bars, aggregates into 3-min candles.
 
@@ -104,6 +104,7 @@ Available CLI Options:
 * `--ticker`: The crypto asset pair to run the backtest against (default: `SOL/USD`).
 * `--days-back`: The historical window size in days (default: `365`).
 * `--initial-equity`: Starting account equity in USD (default: `100.0`).
+* `--donchian-length`: The lookback window length for the Donchian Channel breakout (default: `20`).
 
 Example snippet:
 
@@ -114,7 +115,7 @@ cfg = TradingBotConfig(symbol="XRP/USD")
 bot = TradingBot(config=cfg)
 df = bot.get_historical_bars(cfg.symbol, cfg.history_timeframe, days_back=365)
 
-bt_cfg = BacktestConfig(fixed_trade_size_usd=500.0, stop_multiplier=10.0)
+bt_cfg = BacktestConfig(fixed_trade_size_usd=500.0, stop_multiplier=10.0, donchian_length=20)
 bt = Backtester(data=df, initial_equity=1000.0, config=bt_cfg)
 result = bt.run()
 
