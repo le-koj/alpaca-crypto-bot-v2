@@ -168,6 +168,8 @@ class TradingBotConfig:
     vol_sma_period: int = 20
     vol_surge_factor: float = 1.5     # volume must exceed vol_surge_factor × Vol_SMA (0 disables)
     cooldown_bars: int = 20           # bars to wait after a stop-out before re-entry
+    max_drawdown_limit: float = 0.20  # global peak-to-trough drawdown threshold
+    max_drawdown_24h_limit: float = 0.10  # rolling 24h drawdown threshold
 
     # Data settings
     history_days_back: int = 365
@@ -389,6 +391,16 @@ class TradingBot:
             "new_price": pd.Series(dtype="float64"),
         })
 
+        # Phase 2 Take Profit / Peak Equity / Circuit Breaker states
+        self._tp1_triggered: bool = False
+        self._tp2_triggered: bool = False
+        self._entry_price: float = 0.0
+        self._initial_qty: float = 0.0
+        self._initial_stop: float = 0.0
+        self._peak_equity: float = 0.0
+        self._equity_history_24h: List[Tuple[pd.Timestamp, float]] = []
+        self._circuit_breaker_triggered: bool = False
+
         # Recover last state if an open position exists and logs present
         self._maybe_load_logs()
 
@@ -415,11 +427,45 @@ class TradingBot:
         """
         try:
             positions = self.get_all_positions()
+            active_pos = None
             if positions:
+                for pos in positions:
+                    if pos.symbol in (self.cfg.symbol, self.cfg.symbol_alt):
+                        active_pos = pos
+                        break
+
+            if active_pos:
                 if os.path.exists(self.cfg.trade_log_path):
                     self.trade_log_df = pd.read_csv(self.cfg.trade_log_path)
                 if os.path.exists(self.cfg.stop_change_log_path):
                     self.stop_change_log_df = pd.read_csv(self.cfg.stop_change_log_path)
+                
+                # Recover TP state from trade logs
+                if not self.trade_log_df.empty:
+                    buy_df = self.trade_log_df[(self.trade_log_df["action"] == "BUY") & (self.trade_log_df["symbol"] == self.cfg.symbol)]
+                    if not buy_df.empty:
+                        last_buy = buy_df.iloc[-1]
+                        self._entry_price = float(last_buy["price"])
+                        self._initial_qty = float(last_buy["quantity"])
+                        self._initial_stop = float(last_buy["stop_loss"])
+                        
+                        # Find subsequent sells
+                        buy_idx = buy_df.index[-1]
+                        subsequent_sells = self.trade_log_df.loc[buy_idx+1:]
+                        subsequent_sells = subsequent_sells[subsequent_sells["action"].str.startswith("SELL")]
+                        
+                        current_qty = float(active_pos.qty)
+                        num_sells = len(subsequent_sells)
+                        if num_sells >= 2 or current_qty <= self._initial_qty * 0.45:
+                            self._tp1_triggered = True
+                            self._tp2_triggered = True
+                        elif num_sells == 1 or current_qty <= self._initial_qty * 0.75:
+                            self._tp1_triggered = True
+                            self._tp2_triggered = False
+                        else:
+                            self._tp1_triggered = False
+                            self._tp2_triggered = False
+
                 # sync latest stop into last trade log row
                 if not self.stop_change_log_df.empty and not self.trade_log_df.empty:
                     last_stop = self.stop_change_log_df.iloc[-1]["stop_loss"]
@@ -756,6 +802,12 @@ class TradingBot:
         else:
             d["Vol_SMA_20"] = pd.Series(np.nan, index=d.index)
 
+        # ATR Percentile (rolling 100-bar percentile rank)
+        if "ATR" in d.columns:
+            d["ATR_Percentile"] = d["ATR"].rolling(window=100).rank(pct=True) * 100.0
+        else:
+            d["ATR_Percentile"] = pd.Series(np.nan, index=d.index)
+
         return d
 
     # ---------- Logging ----------
@@ -1002,9 +1054,61 @@ class TradingBot:
         data : pandas.DataFrame
             Historical buffer including the most recent aggregated bar and indicators.
         """
+        # === 1) Circuit Breaker Check ===
+        if self._circuit_breaker_triggered:
+            print("[logic] circuit breaker is active; trading halted.")
+            return
+
+        price_bid = self.get_current_price(self.cfg.symbol, side="BID")
+
+        try:
+            current_equity = self.get_account_equity()
+        except Exception as e:
+            print(f"[logic] error getting account equity: {e}")
+            current_equity = 0.0
+
+        if current_equity > 0.0:
+            if self._peak_equity == 0.0:
+                self._peak_equity = current_equity
+            else:
+                self._peak_equity = max(self._peak_equity, current_equity)
+                
+            global_drawdown = (self._peak_equity - current_equity) / self._peak_equity
+            if global_drawdown > self.cfg.max_drawdown_limit:
+                self._circuit_breaker_triggered = True
+                print(f"[circuit_breaker] Global drawdown limit breached ({global_drawdown:.2%}); shutting down.")
+                positions_to_close = self.get_all_positions()
+                sell_qty = 0.0
+                for pos in positions_to_close:
+                    if pos.symbol in (self.cfg.symbol, self.cfg.symbol_alt):
+                        sell_qty = float(pos.qty)
+                self.close_all_positions()
+                if sell_qty > 0.0:
+                    self.log_trade("SELL_CB", self.cfg.symbol, price_bid, sell_qty)
+                return
+
+            now_ts = pd.Timestamp(datetime.now(UTC))
+            self._equity_history_24h.append((now_ts, current_equity))
+            cutoff = now_ts - timedelta(hours=24)
+            self._equity_history_24h = [item for item in self._equity_history_24h if item[0] >= cutoff]
+            
+            peak_24h = max(item[1] for item in self._equity_history_24h)
+            drawdown_24h = (peak_24h - current_equity) / peak_24h if peak_24h > 0 else 0.0
+            if drawdown_24h > self.cfg.max_drawdown_24h_limit:
+                self._circuit_breaker_triggered = True
+                print(f"[circuit_breaker] 24h drawdown limit breached ({drawdown_24h:.2%}); shutting down.")
+                positions_to_close = self.get_all_positions()
+                sell_qty = 0.0
+                for pos in positions_to_close:
+                    if pos.symbol in (self.cfg.symbol, self.cfg.symbol_alt):
+                        sell_qty = float(pos.qty)
+                self.close_all_positions()
+                if sell_qty > 0.0:
+                    self.log_trade("SELL_CB", self.cfg.symbol, price_bid, sell_qty)
+                return
+
         latest = data.iloc[-1]
         price_ask = self.get_current_price(self.cfg.symbol, side="ASK")
-        price_bid = self.get_current_price(self.cfg.symbol, side="BID")
         atr = latest["ATR"]
         rsi = latest["RSI"]
         sma_s, sma_m, sma_l = (latest[f"SMA_{p}"] for p in self.cfg.sma_periods)
@@ -1043,36 +1147,142 @@ class TradingBot:
                 if qty <= 0:
                     print("[logic] qty<=0; skip")
                     return
-                stop_loss = price_ask - (self.cfg.stop_multiplier * atr)
+
+                # Fetch asset precision dynamically for BUY order sizing
+                try:
+                    asset = self.trade_client.get_asset(self.cfg.symbol)
+                    min_inc = getattr(asset, "min_trade_increment", None)
+                    if min_inc is not None and min_inc > 0:
+                        import math
+                        decimals = max(0, int(round(-math.log10(min_inc))))
+                    else:
+                        decimals = 4
+                except Exception as e:
+                    print(f"[warn] could not query asset precision dynamically: {e}")
+                    decimals = 4
+
+                qty = round(qty, decimals)
+                if qty <= 0:
+                    print("[logic] rounded qty<=0; skip")
+                    return
+
+                # Calculate stop_loss based on adaptive ATR stop multiplier at entry
+                atr_pct = latest.get("ATR_Percentile", np.nan)
+                if pd.isna(atr_pct):
+                    stop_mult = 3.5
+                elif atr_pct < 30.0:
+                    stop_mult = 2.5
+                elif atr_pct <= 70.0:
+                    stop_mult = 3.5
+                else:
+                    stop_mult = 5.0
+
+                stop_loss = price_ask - (stop_mult * atr)
                 order = self.live_trade("BUY", self.cfg.symbol, qty, price_ask)
                 if order:
+                    self._entry_price = price_ask
+                    self._initial_qty = qty
+                    self._initial_stop = stop_loss
+                    self._tp1_triggered = False
+                    self._tp2_triggered = False
                     self.log_trade("BUY", self.cfg.symbol, price_ask, qty, stop_loss)
                     self.log_stoploss_change(stop_loss, self.cfg.symbol, qty, price_ask, price_ask)
                 return
             print(f"[logic] no entry: SMA=({sma_s:.4f},{sma_m:.4f},{sma_l:.4f}) RSI={rsi:.2f} ADX_14={adx if not pd.isna(adx) else 'N/A'} vol_ok={vol_ok}")
             return
 
-        # Have a position (and no outstanding orders): manage trailing stop
+        # Have a position (and no outstanding orders): manage trailing stop / TP
         if positions and not open_orders:
             if self.trade_log_df.empty:
                 print("[logic] no trade log to manage stop.")
                 return
 
-            last = self.trade_log_df.iloc[-1]
-            current_stop = float(last["stop_loss"])
-            position_qty = float(last["quantity"])
-            entry_price = float(last["price"])
-            new_stop = latest["close"] - (self.cfg.stop_multiplier * atr)
+            # Retrieve active position properties
+            last_buy_df = self.trade_log_df[self.trade_log_df["action"] == "BUY"]
+            if last_buy_df.empty:
+                entry_price = self._entry_price if self._entry_price > 0 else float(self.trade_log_df.iloc[-1]["price"])
+                initial_qty = self._initial_qty if self._initial_qty > 0 else float(self.trade_log_df.iloc[-1]["quantity"])
+                initial_stop = self._initial_stop if self._initial_stop > 0 else float(self.trade_log_df.iloc[-1]["stop_loss"])
+            else:
+                last_buy = last_buy_df.iloc[-1]
+                entry_price = self._entry_price if self._entry_price > 0 else float(last_buy["price"])
+                initial_qty = self._initial_qty if self._initial_qty > 0 else float(last_buy["quantity"])
+                initial_stop = self._initial_stop if self._initial_stop > 0 else float(last_buy["stop_loss"])
 
-            # Trail up
-            if new_stop > current_stop:
-                self.trade_log_df.iloc[-1, self.trade_log_df.columns.get_loc("stop_loss")] = new_stop
-                self.trade_log_df.to_csv(self.cfg.trade_log_path, index=False)
-                self.log_stoploss_change(new_stop, self.cfg.symbol, position_qty, entry_price, price_ask)
+            current_stop = float(self.trade_log_df.iloc[-1]["stop_loss"])
+            if pd.isna(current_stop):
+                current_stop = initial_stop
+
+            # Compute dynamic ATR stop multiplier
+            atr_pct = latest.get("ATR_Percentile", np.nan)
+            if pd.isna(atr_pct):
+                stop_mult = 3.5
+            elif atr_pct < 30.0:
+                stop_mult = 2.5
+            elif atr_pct <= 70.0:
+                stop_mult = 3.5
+            else:
+                stop_mult = 5.0
+
+            # Calculate asset precision
+            try:
+                asset = self.trade_client.get_asset(self.cfg.symbol)
+                min_inc = getattr(asset, "min_trade_increment", None)
+                if min_inc is not None and min_inc > 0:
+                    import math
+                    decimals = max(0, int(round(-math.log10(min_inc))))
+                else:
+                    decimals = 4
+            except Exception as e:
+                print(f"[warn] could not query asset precision dynamically: {e}")
+                decimals = 4
+
+            R = entry_price - initial_stop
+            R = max(R, 1e-6)
+
+            # Check TP1 trigger
+            if not self._tp1_triggered and price_bid >= entry_price + R:
+                qty_to_sell = round(initial_qty * 0.33, decimals)
+                if qty_to_sell > 0:
+                    order = self.live_trade("SELL", self.cfg.symbol, qty_to_sell, price_bid)
+                    if order:
+                        self._tp1_triggered = True
+                        current_stop = entry_price
+                        self.log_trade("SELL_TP1", self.cfg.symbol, price_bid, qty_to_sell, current_stop)
+                        self.log_stoploss_change(current_stop, self.cfg.symbol, initial_qty - qty_to_sell, entry_price, price_ask)
+                return
+
+            # Check TP2 trigger
+            elif self._tp1_triggered and not self._tp2_triggered and price_bid >= entry_price + 2.0 * R:
+                qty_to_sell = round(initial_qty * 0.33, decimals)
+                if qty_to_sell > 0:
+                    order = self.live_trade("SELL", self.cfg.symbol, qty_to_sell, price_bid)
+                    if order:
+                        self._tp2_triggered = True
+                        new_stop = latest["close"] - (stop_mult * atr)
+                        current_stop = max(current_stop, new_stop)
+                        self.log_trade("SELL_TP2", self.cfg.symbol, price_bid, qty_to_sell, current_stop)
+                        self.log_stoploss_change(current_stop, self.cfg.symbol, initial_qty - 2.0 * qty_to_sell, entry_price, price_ask)
+                return
+
+            # Regular Trailing Stop update (only if not locked between TP1 and TP2)
+            else:
+                if not self._tp1_triggered or self._tp2_triggered:
+                    new_stop = latest["close"] - (stop_mult * atr)
+                    if new_stop > current_stop:
+                        self.trade_log_df.iloc[-1, self.trade_log_df.columns.get_loc("stop_loss")] = new_stop
+                        self.trade_log_df.to_csv(self.cfg.trade_log_path, index=False)
+                        
+                        remaining_qty = initial_qty
+                        for pos in positions:
+                            if pos.symbol in (self.cfg.symbol, self.cfg.symbol_alt):
+                                remaining_qty = float(pos.qty)
+                        
+                        self.log_stoploss_change(new_stop, self.cfg.symbol, remaining_qty, entry_price, price_ask)
+                        current_stop = new_stop
 
             # Stopout check (use bid to simulate exit)
             if price_bid <= current_stop:
-                # find matching symbol in positions (can be "XRPUSD")
                 for pos in positions:
                     if pos.symbol in (self.cfg.symbol, self.cfg.symbol_alt):
                         sell_qty = float(pos.qty)
@@ -1082,7 +1292,8 @@ class TradingBot:
                             new_equity = self.get_account_equity() + pnl
                             self.log_trade("SELL_SL", self.cfg.symbol, price_bid, sell_qty)
                             self.log_equity(pnl, new_equity)
-                            # Activate cooldown after stop-out
+                            self._tp1_triggered = False
+                            self._tp2_triggered = False
                             self._cooldown_remaining = self.cfg.cooldown_bars
                 return
 

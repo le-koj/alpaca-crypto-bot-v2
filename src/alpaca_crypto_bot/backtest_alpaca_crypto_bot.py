@@ -196,6 +196,8 @@ class BacktestConfig:
     require_volume: bool = True       # If True, only enter if volume > vol_surge_factor × Vol_SMA_20
     vol_surge_factor: float = 1.5     # Volume surge multiplier
     cooldown_bars: int = 20           # Bars to wait after stop-out before allowing re-entry
+    max_drawdown_limit: float = 0.20  # global peak-to-trough drawdown threshold
+    max_drawdown_24h_limit: float = 0.10  # rolling 24h drawdown threshold
 
     # Analytics/logging
     analytics_uri: str = "./analytics"
@@ -430,7 +432,7 @@ class Backtester:
         self.data = data.copy()
 
         # Add indicators if they are missing, ensuring consistency with live bot
-        indicator_cols = [f"SMA_{p}" for p in self.cfg.sma_periods] + ["ATR", "RSI", "ADX_14", "Vol_SMA_20"]
+        indicator_cols = [f"SMA_{p}" for p in self.cfg.sma_periods] + ["ATR", "RSI", "ADX_14", "Vol_SMA_20", "ATR_Percentile"]
         if not set(indicator_cols).issubset(self.data.columns):
             self.data = TradingBot.add_indicators(
                 self.data,
@@ -445,6 +447,16 @@ class Backtester:
         self.available_equity: float = float(initial_equity)  # Deployable after reserving notional
         self.position: Optional[Position] = None              # Active trade position (None if flat)
         self._cooldown_remaining: int = 0                  # Bars until re-entry allowed after stop-out
+
+        # Phase 2 Take Profit / Peak Equity / Circuit Breaker states
+        self._tp1_triggered: bool = False
+        self._tp2_triggered: bool = False
+        self._entry_price: float = 0.0
+        self._initial_qty: float = 0.0
+        self._initial_stop: float = 0.0
+        self._peak_equity: float = 0.0
+        self._equity_history_24h: List[Tuple[pd.Timestamp, float]] = []
+        self._circuit_breaker_triggered: bool = False
 
         # Internal logs (lists → DataFrames at end of run to avoid concat warnings)
         self._trades: List[Dict[str, Any]] = []               # List of trade dicts
@@ -786,7 +798,50 @@ class Backtester:
         atr = float(self.data["ATR"].iloc[i])
         rsi = float(self.data["RSI"].iloc[i]) if not pd.isna(self.data["RSI"].iloc[i]) else np.nan
 
-        # === 1) Entry logic ===
+        # === 1) Circuit Breaker Check ===
+        if self._circuit_breaker_triggered:
+            self._log_equity_point(ts)
+            return
+
+        current_equity = self.realized_equity
+        if self.position is not None:
+            current_equity = self.available_equity + price * self.position.quantity
+
+        if self._peak_equity == 0.0:
+            self._peak_equity = current_equity
+        else:
+            self._peak_equity = max(self._peak_equity, current_equity)
+
+        global_drawdown = (self._peak_equity - current_equity) / self._peak_equity if self._peak_equity > 0 else 0.0
+        if global_drawdown > self.cfg.max_drawdown_limit:
+            self._circuit_breaker_triggered = True
+            if self.position is not None:
+                pnl = (price - self.position.entry_price) * self.position.quantity
+                self.realized_equity += pnl
+                self.available_equity = self.realized_equity
+                self._log_trade("SELL_CB", ts, price, self.position.quantity, self.position.stop)
+                self.position = None
+            self._log_equity_point(ts)
+            return
+
+        self._equity_history_24h.append((ts, current_equity))
+        cutoff = ts - pd.Timedelta(hours=24)
+        self._equity_history_24h = [item for item in self._equity_history_24h if item[0] >= cutoff]
+        
+        peak_24h = max(item[1] for item in self._equity_history_24h)
+        drawdown_24h = (peak_24h - current_equity) / peak_24h if peak_24h > 0 else 0.0
+        if drawdown_24h > self.cfg.max_drawdown_24h_limit:
+            self._circuit_breaker_triggered = True
+            if self.position is not None:
+                pnl = (price - self.position.entry_price) * self.position.quantity
+                self.realized_equity += pnl
+                self.available_equity = self.realized_equity
+                self._log_trade("SELL_CB", ts, price, self.position.quantity, self.position.stop)
+                self.position = None
+            self._log_equity_point(ts)
+            return
+
+        # === 2) Entry logic ===
         # If we are flat (no open position), check if we should enter long.
         if self.position is None:
             # Enforce post-stop-out cooldown
@@ -804,11 +859,31 @@ class Backtester:
                     return
                 # Calculate position size in units of the asset.
                 qty = notional / price
-                # Place initial stop based on ATR multiple.
-                stop = price - (self.cfg.stop_multiplier * atr)
+
+                # Calculate stop_loss based on adaptive ATR stop multiplier at entry
+                atr_pct = self.data["ATR_Percentile"].iloc[i]
+                if pd.isna(atr_pct):
+                    stop_mult = 3.5
+                elif atr_pct < 30.0:
+                    stop_mult = 2.5
+                elif atr_pct <= 70.0:
+                    stop_mult = 3.5
+                else:
+                    stop_mult = 5.0
+
+                stop = price - (stop_mult * atr)
+                
                 # Open new position and reserve equity.
                 self.position = Position(entry_price=price, stop=stop, quantity=qty, entry_timestamp=ts)
                 self.available_equity = self.realized_equity - notional
+
+                # Set entry stats for TP tracking
+                self._entry_price = price
+                self._initial_qty = qty
+                self._initial_stop = stop
+                self._tp1_triggered = False
+                self._tp2_triggered = False
+
                 # Log the trade entry and equity snapshot.
                 self._log_trade("BUY", ts, price, qty, stop)
                 self._log_equity_point(ts)
@@ -818,29 +893,86 @@ class Backtester:
             self._log_equity_point(ts)
             return
 
-        # === 2) Management logic (already in a position) ===
-        # Update trailing stop to lock in profits if price has moved favorably.
-        self._update_trailing_stop(price, atr)
+        # === 3) Management logic (already in a position) ===
+        # Calculate risk units
+        R = self._entry_price - self._initial_stop
+        R = max(R, 1e-6)
 
-        # Check stop-loss exit condition.
+        # Check take-profit levels
+        # TP1: Unrealized PnL >= 1R
+        if not self._tp1_triggered and price >= self._entry_price + R:
+            qty_to_sell = float(self._initial_qty * 0.33)
+            qty_to_sell = round(qty_to_sell, 9)
+            qty_to_sell = min(qty_to_sell, self.position.quantity)
+            
+            pnl_tp1 = (price - self.position.entry_price) * qty_to_sell
+            self.realized_equity += pnl_tp1
+            self.available_equity += price * qty_to_sell
+            
+            self.position.quantity -= qty_to_sell
+            self.position.stop = self._entry_price
+            self._tp1_triggered = True
+            
+            self._log_trade("SELL_TP1", ts, price, qty_to_sell, self.position.stop)
+
+        # TP2: Unrealized PnL >= 2R
+        elif self._tp1_triggered and not self._tp2_triggered and price >= self._entry_price + 2.0 * R:
+            qty_to_sell = float(self._initial_qty * 0.33)
+            qty_to_sell = round(qty_to_sell, 9)
+            qty_to_sell = min(qty_to_sell, self.position.quantity)
+            
+            pnl_tp2 = (price - self.position.entry_price) * qty_to_sell
+            self.realized_equity += pnl_tp2
+            self.available_equity += price * qty_to_sell
+            
+            self.position.quantity -= qty_to_sell
+            self._tp2_triggered = True
+
+            # Resume trailing stop calculation
+            atr_pct = self.data["ATR_Percentile"].iloc[i]
+            if pd.isna(atr_pct):
+                stop_mult = 3.5
+            elif atr_pct < 30.0:
+                stop_mult = 2.5
+            elif atr_pct <= 70.0:
+                stop_mult = 3.5
+            else:
+                stop_mult = 5.0
+            
+            new_stop = price - stop_mult * atr
+            self.position.stop = max(self.position.stop, new_stop)
+            
+            self._log_trade("SELL_TP2", ts, price, qty_to_sell, self.position.stop)
+
+        # Regular Trailing Stop update (only if not locked between TP1 and TP2)
+        else:
+            if not self._tp1_triggered or self._tp2_triggered:
+                atr_pct = self.data["ATR_Percentile"].iloc[i]
+                if pd.isna(atr_pct):
+                    stop_mult = 3.5
+                elif atr_pct < 30.0:
+                    stop_mult = 2.5
+                elif atr_pct <= 70.0:
+                    stop_mult = 3.5
+                else:
+                    stop_mult = 5.0
+
+                new_stop = price - stop_mult * atr
+                if new_stop > self.position.stop:
+                    self.position.stop = new_stop
+
+        # Check stop-loss exit condition
         if price <= self.position.stop:
-            # Calculate realized profit/loss for the position.
             pnl = (price - self.position.entry_price) * self.position.quantity
-            # Update realized and available equity.
             self.realized_equity += pnl
             self.available_equity = self.realized_equity
-            # Log the exit trade (SELL) with stop information.
+            
             self._log_trade("SELL", ts, price, self.position.quantity, self.position.stop)
-            # Clear the open position.
             self.position = None
-            # Activate post-stop-out cooldown
             self._cooldown_remaining = self.cfg.cooldown_bars
-            # Record updated equity snapshot.
             self._log_equity_point(ts)
             return
 
-        # === 3) Still holding position, no exit triggered ===
-        # Record ongoing equity snapshot to track equity curve over time.
         self._log_equity_point(ts)
 
     # ----- Driver -----
@@ -962,20 +1094,30 @@ class Backtester:
             - If there are no SELL events, PnL and win rate default to 0.
             - Max drawdown is computed on realized equity only.
         """
-        # Count sells as completed trades
-        n_trades = int((trades["action"] == "SELL").sum()) if not trades.empty else 0
+        # Count sells as completed trades (any action starting with "SELL")
+        n_trades = int(trades["action"].str.startswith("SELL").sum()) if not trades.empty else 0
 
         # Compute realized PnL per completed trade
         pnl_list: List[float] = []
         if n_trades > 0:
-            # Pair each SELL with the last unmatched BUY
+            # Pair each SELL-type action with the last unmatched BUY, keeping track of remaining qty
             stack: List[Dict[str, Any]] = []
             for _, row in trades.iterrows():
                 if row["action"] == "BUY":
-                    stack.append(row.to_dict())
-                elif row["action"] == "SELL" and stack:
-                    buy = stack.pop()  # LIFO is fine for a single-position backtester
-                    pnl = (row["price"] - buy["price"]) * buy["quantity"]
+                    buy_rec = row.to_dict()
+                    buy_rec["remaining_qty"] = buy_rec["quantity"]
+                    stack.append(buy_rec)
+                elif row["action"].startswith("SELL") and stack:
+                    sell_qty = row["quantity"]
+                    pnl = 0.0
+                    while sell_qty > 0 and stack:
+                        top = stack[-1]
+                        match_qty = min(sell_qty, top["remaining_qty"])
+                        pnl += (row["price"] - top["price"]) * match_qty
+                        top["remaining_qty"] -= match_qty
+                        sell_qty -= match_qty
+                        if top["remaining_qty"] <= 1e-9:
+                            stack.pop()
                     pnl_list.append(float(pnl))
 
         wins = sum(1 for x in pnl_list if x > 0)

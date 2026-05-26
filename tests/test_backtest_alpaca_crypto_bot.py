@@ -254,7 +254,7 @@ class TestBacktesterLogic(unittest.TestCase):
         res = bt.run()
 
         buys = res.trades[res.trades["action"] == "BUY"]
-        sells = res.trades[res.trades["action"] == "SELL"]
+        sells = res.trades[res.trades["action"].str.startswith("SELL")]
         self.assertGreaterEqual(len(buys), 1)
         self.assertGreaterEqual(len(sells), 1)
         self.assertEqual(res.summary["num_trades"], len(sells))
@@ -409,6 +409,8 @@ class TestBacktesterLogic(unittest.TestCase):
         df["RSI"] = 60.0
         df["ADX_14"] = 30.0
         df["Vol_SMA_20"] = 50.0
+        df["ATR_Percentile"] = 50.0
+        
         
         cfg = BacktestConfig(
             fixed_trade_size_usd=100.0,
@@ -432,6 +434,147 @@ class TestBacktesterLogic(unittest.TestCase):
         
         # Second buy should occur after cooldown (bar 5 + 20 + 1 = 26)
         self.assertEqual(buys.iloc[1]["timestamp"], df.index[26])
+
+    def test_adaptive_atr_stop(self):
+        """Verify dynamic ATR multipliers (2.5x, 3.5x, 5.0x) based on ATR_Percentile."""
+        idx = pd.date_range(start="2026-01-01", periods=10, freq="min", tz=UTC)
+        df = pd.DataFrame(index=idx)
+        close = np.full(10, 10.0)
+        df["close"] = close
+        df["open"] = close
+        df["high"] = close
+        df["low"] = close
+        df["volume"] = 100.0
+        df["symbol"] = "XRP/USD"
+        
+        # Bullish indicator stack to trigger entry
+        df["SMA_20"] = 11.0
+        df["SMA_50"] = 10.5
+        df["SMA_200"] = 10.0
+        df["ATR"] = 1.0
+        df["RSI"] = 60.0
+        df["ADX_14"] = 30.0
+        df["Vol_SMA_20"] = 50.0
+        
+        # Test low volatility (ATR_Percentile = 15.0 -> multiplier = 2.5)
+        df_low = df.copy()
+        df_low["ATR_Percentile"] = 15.0
+        cfg_low = BacktestConfig(fixed_trade_size_usd=100.0, require_rsi=True, require_adx=False, require_volume=False)
+        bt_low = Backtester(df_low, initial_equity=1000.0, config=cfg_low)
+        res_low = bt_low.run()
+        buy_low = res_low.trades[res_low.trades["action"] == "BUY"].iloc[0]
+        # stop = 10.0 - 2.5 * 1.0 = 7.5
+        self.assertAlmostEqual(buy_low["stop"], 7.5)
+
+        # Test normal volatility (ATR_Percentile = 50.0 -> multiplier = 3.5)
+        df_normal = df.copy()
+        df_normal["ATR_Percentile"] = 50.0
+        bt_normal = Backtester(df_normal, initial_equity=1000.0, config=cfg_low)
+        res_normal = bt_normal.run()
+        buy_normal = res_normal.trades[res_normal.trades["action"] == "BUY"].iloc[0]
+        # stop = 10.0 - 3.5 * 1.0 = 6.5
+        self.assertAlmostEqual(buy_normal["stop"], 6.5)
+
+        # Test high volatility (ATR_Percentile = 85.0 -> multiplier = 5.0)
+        df_high = df.copy()
+        df_high["ATR_Percentile"] = 85.0
+        bt_high = Backtester(df_high, initial_equity=1000.0, config=cfg_low)
+        res_high = bt_high.run()
+        buy_high = res_high.trades[res_high.trades["action"] == "BUY"].iloc[0]
+        # stop = 10.0 - 5.0 * 1.0 = 5.0
+        self.assertAlmostEqual(buy_high["stop"], 5.0)
+
+    def test_partial_take_profit_scaling(self):
+        """Verify TP1 at 1R (sell 33%, stop to breakeven) and TP2 at 2R (sell another 33%, resume trail)."""
+        idx = pd.date_range(start="2026-01-01", periods=10, freq="min", tz=UTC)
+        df = pd.DataFrame(index=idx)
+        # Entry price: 10.0. ATR = 0.2. stop_mult = 5.0. Stop = 10 - 5*0.2 = 9.0.
+        # R = 1.0.
+        close = [10.0, 11.1, 12.1, 9.9, 9.9, 9.9, 9.9, 9.9, 9.9, 9.9]
+        df["close"] = close
+        df["open"] = close
+        df["high"] = close
+        df["low"] = close
+        df["volume"] = 100.0
+        df["symbol"] = "XRP/USD"
+        
+        df["SMA_20"] = 11.0
+        df["SMA_50"] = 10.5
+        df["SMA_200"] = 10.0
+        df["ATR"] = 0.2
+        df["RSI"] = 60.0
+        df["ADX_14"] = 30.0
+        df["Vol_SMA_20"] = 50.0
+        df["ATR_Percentile"] = 80.0
+        
+        cfg = BacktestConfig(
+            fixed_trade_size_usd=100.0,
+            require_rsi=True,
+            require_adx=False,
+            require_volume=False,
+        )
+        bt = Backtester(df, initial_equity=1000.0, config=cfg)
+        res = bt.run()
+        
+        # Verify trades
+        trades = res.trades
+        buys = trades[trades["action"] == "BUY"]
+        tp1s = trades[trades["action"] == "SELL_TP1"]
+        tp2s = trades[trades["action"] == "SELL_TP2"]
+        sells = trades[trades["action"] == "SELL"]
+        
+        self.assertEqual(len(buys), 1)
+        self.assertEqual(len(tp1s), 1)
+        self.assertEqual(len(tp2s), 1)
+        self.assertEqual(len(sells), 1)
+        
+        # Check quantities
+        initial_qty = buys.iloc[0]["quantity"]
+        self.assertAlmostEqual(initial_qty, 10.0)
+        self.assertAlmostEqual(tp1s.iloc[0]["quantity"], 3.3)
+        self.assertAlmostEqual(tp2s.iloc[0]["quantity"], 3.3)
+        self.assertAlmostEqual(sells.iloc[0]["quantity"], 3.4)
+        
+        # Check stops
+        self.assertAlmostEqual(tp1s.iloc[0]["stop"], 10.0)
+        self.assertAlmostEqual(tp2s.iloc[0]["stop"], 11.1)
+
+    def test_max_drawdown_circuit_breaker(self):
+        """Verify max peak-to-trough drawdown circuit breaker closes positions and halts trading."""
+        idx = pd.date_range(start="2026-01-01", periods=10, freq="min", tz=UTC)
+        df = pd.DataFrame(index=idx)
+        close = [10.0, 10.0, 8.5, 5.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+        df["close"] = close
+        df["open"] = close
+        df["high"] = close
+        df["low"] = close
+        df["volume"] = 100.0
+        df["symbol"] = "XRP/USD"
+        
+        df["SMA_20"] = 11.0
+        df["SMA_50"] = 10.5
+        df["SMA_200"] = 10.0
+        df["ATR"] = 0.5
+        df["RSI"] = 60.0
+        df["ADX_14"] = 30.0
+        df["Vol_SMA_20"] = 50.0
+        df["ATR_Percentile"] = 80.0
+        
+        cfg = BacktestConfig(
+            fixed_trade_size_usd=500.0,
+            stop_multiplier=100.0,
+            require_rsi=True,
+            require_adx=False,
+            require_volume=False,
+            max_drawdown_limit=0.10,
+        )
+        bt = Backtester(df, initial_equity=1000.0, config=cfg)
+        res = bt.run()
+        
+        trades = res.trades
+        sell_cbs = trades[trades["action"] == "SELL_CB"]
+        self.assertEqual(len(sell_cbs), 1)
+        self.assertEqual(len(trades[trades["action"] == "BUY"]), 1)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,19 @@ import os, sys
 import argparse
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]        # project root
+
+# Load .env file manually if it exists
+env_file = ROOT / ".env"
+if env_file.exists():
+    with open(env_file, "r") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip("'").strip('"')
+                os.environ[k] = v
+
 SRC  = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -12,6 +25,11 @@ from alpaca_crypto_bot.trading_bot import TradingBot, TradingBotConfig
 import pandas as pd
 
 def main():
+    # Set logging level to WARNING to silence verbose logs and speed up backtest
+    from alpaca_crypto_bot.logging_setup import LOG
+    import logging
+    LOG.setLevel(logging.WARNING)
+
     parser = argparse.ArgumentParser(description="Run historical backtest for Alpaca Crypto Bot.")
     parser.add_argument("--ticker", type=str, default="SOL/USD", help="Symbol to backtest (e.g. SOL/USD, XRP/USD)")
     parser.add_argument("--days-back", type=int, default=365, help="Number of days of history to download")
@@ -21,7 +39,7 @@ def main():
     # Get historical bars (or load from CSV)
     cfg_live = TradingBotConfig(
         symbol=args.ticker,
-        log_level="INFO",
+        log_level="WARNING",
         analytics_uri="./analytics",
         enable_csv_logs=False,   # keep True if your tests expect CSVs
     )
