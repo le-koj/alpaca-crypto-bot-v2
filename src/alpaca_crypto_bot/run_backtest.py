@@ -42,6 +42,12 @@ def main():
         default="timestamp_counter",
         help="Filename naming scheme for Parquet sinks (uuid, timestamp, or timestamp_counter)"
     )
+    parser.add_argument(
+        "--clear-analytics",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Clear existing backtest Parquet files for the symbol before running"
+    )
     args = parser.parse_args()
 
     # Get historical bars (or load from CSV)
@@ -66,6 +72,7 @@ def main():
         cooldown_bars=20,
         analytics_uri="./analytics",  # or "s3://my-bucket/alpaca"
         parquet_naming=args.parquet_naming,
+        clear_analytics=args.clear_analytics,
     )
 
     bt = Backtester(data=df, initial_equity=args.initial_equity, config=bt_cfg)

@@ -563,6 +563,91 @@ class TestBacktesterLogic(unittest.TestCase):
         self.assertEqual(len(sell_cbs), 1)
         self.assertEqual(len(trades[trades["action"] == "BUY"]), 1)
 
+    def test_clear_analytics(self):
+        """Verify that Backtester clears existing analytics directories if clear_analytics is True, and keeps them if False."""
+        import tempfile
+        import shutil
+        import os
+
+        # Setup input data
+        idx = pd.date_range(start="2026-01-01", periods=10, freq="min", tz=UTC)
+        df = pd.DataFrame(index=idx)
+        df["close"] = 10.0
+        df["open"] = 10.0
+        df["high"] = 10.0
+        df["low"] = 10.0
+        df["volume"] = 100.0
+        df["symbol"] = "XRP/USD"
+        df["DC_Upper"] = 9.5
+        df["ATR"] = 1.0
+        df["RSI"] = 60.0
+        df["ADX_14"] = 30.0
+        df["Vol_SMA_20"] = 50.0
+        df["ATR_Percentile"] = 50.0
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. Test clear_analytics=True
+            trades_dir = os.path.join(tmpdir, "bt_trades", "symbol=XRP_USD")
+            equity_dir = os.path.join(tmpdir, "bt_equity", "symbol=XRP_USD")
+            os.makedirs(trades_dir, exist_ok=True)
+            os.makedirs(equity_dir, exist_ok=True)
+
+            # Create dummy files
+            dummy_trade_file = os.path.join(trades_dir, "dummy.parquet")
+            dummy_equity_file = os.path.join(equity_dir, "dummy.parquet")
+            with open(dummy_trade_file, "w") as f:
+                f.write("data")
+            with open(dummy_equity_file, "w") as f:
+                f.write("data")
+
+            self.assertTrue(os.path.exists(dummy_trade_file))
+            self.assertTrue(os.path.exists(dummy_equity_file))
+
+            cfg = BacktestConfig(
+                fixed_trade_size_usd=100.0,
+                analytics_uri=tmpdir,
+                clear_analytics=True,
+                require_adx=False,
+                require_volume=False,
+            )
+
+            # Instantiating Backtester should trigger the clearing logic
+            bt = Backtester(df, initial_equity=1000.0, config=cfg)
+            bt.sink.close() # Clean up the sink
+
+            # Directories should be cleared
+            self.assertFalse(os.path.exists(trades_dir))
+            self.assertFalse(os.path.exists(equity_dir))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 2. Test clear_analytics=False
+            trades_dir = os.path.join(tmpdir, "bt_trades", "symbol=XRP_USD")
+            equity_dir = os.path.join(tmpdir, "bt_equity", "symbol=XRP_USD")
+            os.makedirs(trades_dir, exist_ok=True)
+            os.makedirs(equity_dir, exist_ok=True)
+
+            dummy_trade_file = os.path.join(trades_dir, "dummy.parquet")
+            dummy_equity_file = os.path.join(equity_dir, "dummy.parquet")
+            with open(dummy_trade_file, "w") as f:
+                f.write("data")
+            with open(dummy_equity_file, "w") as f:
+                f.write("data")
+
+            cfg = BacktestConfig(
+                fixed_trade_size_usd=100.0,
+                analytics_uri=tmpdir,
+                clear_analytics=False,
+                require_adx=False,
+                require_volume=False,
+            )
+
+            bt = Backtester(df, initial_equity=1000.0, config=cfg)
+            bt.sink.close() # Clean up the sink
+
+            # Directories should still exist
+            self.assertTrue(os.path.exists(dummy_trade_file))
+            self.assertTrue(os.path.exists(dummy_equity_file))
+
 
 if __name__ == "__main__":
     unittest.main()

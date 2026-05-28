@@ -198,6 +198,7 @@ class BacktestConfig:
     # Analytics/logging
     analytics_uri: str = "./analytics"
     parquet_naming: str = "timestamp_counter"
+    clear_analytics: bool = True
 
     def validate(self) -> None:
         """Validate the configuration settings.
@@ -463,6 +464,19 @@ class Backtester:
         # Internal logs (lists → DataFrames at end of run to avoid concat warnings)
         self._trades: List[Dict[str, Any]] = []               # List of trade dicts
         self._equity_curve: List[Tuple[pd.Timestamp, float]] = []  # Equity snapshots
+
+        # Clear existing backtest analytics for the symbol if configured
+        if self.cfg.clear_analytics and self.cfg.analytics_uri:
+            import shutil
+            sanitized_symbol = self.symbol.replace("/", "_")
+            for dataset in ["bt_trades", "bt_equity"]:
+                target_dir = os.path.join(self.cfg.analytics_uri, dataset, f"symbol={sanitized_symbol}")
+                if os.path.isdir(target_dir):
+                    try:
+                        shutil.rmtree(target_dir)
+                        LOG.info("bt_clear_analytics", extra={"dataset": dataset, "symbol": self.symbol, "directory": target_dir})
+                    except Exception as e:
+                        LOG.warning("bt_clear_analytics_error", extra={"directory": target_dir, "error_msg": str(e)})
 
         # Buffered Parquet sink for backtest analytics
         self.sink = SafeBufferedParquetSink(
