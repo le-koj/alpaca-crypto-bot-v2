@@ -864,7 +864,7 @@ class TradingBot:
                 symbol,
             )
         except Exception as e:
-            LOG.error("parquet_write_error", extra={"dataset": "trades", "message": str(e)})
+            LOG.error("parquet_write_error", extra={"dataset": "trades", "error_msg": str(e)})
             
         # keep your CSV behavior (so existing tests keep passing)
         self._append_row(self.trade_log_df, {"timestamp": ts, **row})
@@ -899,7 +899,7 @@ class TradingBot:
                 self.cfg.symbol,
             )
         except Exception as e:
-            LOG.error("parquet_write_error", extra={"dataset": "equity", "message": str(e)})
+            LOG.error("parquet_write_error", extra={"dataset": "equity", "error_msg": str(e)})
         self._append_row(self.equity_log_df, {"timestamp": ts, **row})
         if self.cfg.enable_csv_logs:
             self.equity_log_df.to_csv(self.cfg.equity_log_path, index=False)
@@ -962,7 +962,7 @@ class TradingBot:
                 symbol,
             )
         except Exception as e:
-            LOG.error("parquet_write_error", extra={"dataset": "stop_updates", "message": str(e)})
+            LOG.error("parquet_write_error", extra={"dataset": "stop_updates", "error_msg": str(e)})
 
         # Keep local CSV (useful for dev/tests)
         self._append_row(self.stop_change_log_df, {"timestamp": ts, **row})
@@ -1522,7 +1522,7 @@ class TradingBot:
                 self.sink.close()   # <— flush any remaining buffers
                 LOG.info("parquet_sink_closed")
             except Exception as e:
-                LOG.error("parquet_close_error", extra={"message": str(e)})
+                LOG.error("parquet_close_error", extra={"error_msg": str(e)})
 
 
 if __name__ == "__main__":

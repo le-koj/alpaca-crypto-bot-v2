@@ -1,0 +1,12 @@
+{"ts":"2026-05-28T18:06:35.984934+00:00","level":"warning","event":"parquet_retry_local","app":"alpaca-crypto-bot","env":"dev","version":"0.1.0"}
+{"ts":"2026-05-28T18:06:36.738334+00:00","level":"warning","event":"parquet_retry_local","app":"alpaca-crypto-bot","env":"dev","version":"0.1.0"}
+{"ts":"2026-05-28T18:06:38.339769+00:00","level":"warning","event":"parquet_retry_local","app":"alpaca-crypto-bot","env":"dev","version":"0.1.0"}
+{"ts":"2026-05-28T18:06:41.542965+00:00","level":"error","event":"parquet_write_error","app":"alpaca-crypto-bot","env":"dev","version":"0.1.0"}
+{"ts":"2026-05-28T18:31:18.028688+00:00","level":"warning","event":"parquet_retry_local","app":"alpaca-crypto-bot","env":"dev","version":"0.1.0"}
+{"ts":"2026-05-28T18:31:18.794130+00:00","level":"warning","event":"parquet_retry_local","app":"alpaca-crypto-bot","env":"dev","version":"0.1.0"}
+{"ts":"2026-05-28T18:31:20.396490+00:00","level":"warning","event":"parquet_retry_local","app":"alpaca-crypto-bot","env":"dev","version":"0.1.0"}
+{"ts":"2026-05-28T18:31:23.600279+00:00","level":"error","event":"parquet_write_error","app":"alpaca-crypto-bot","env":"dev","version":"0.1.0"}
+{"ts":"2026-05-28T18:58:06.277264+00:00","level":"warning","event":"parquet_retry_local","app":"alpaca-crypto-bot","env":"dev","version":"0.1.0"}
+{"ts":"2026-05-28T18:58:07.049049+00:00","level":"warning","event":"parquet_retry_local","app":"alpaca-crypto-bot","env":"dev","version":"0.1.0"}
+{"ts":"2026-05-28T18:58:08.652247+00:00","level":"warning","event":"parquet_retry_local","app":"alpaca-crypto-bot","env":"dev","version":"0.1.0"}
+{"ts":"2026-05-28T18:58:11.855610+00:00","level":"error","event":"parquet_write_error","app":"alpaca-crypto-bot","env":"dev","version":"0.1.0"}

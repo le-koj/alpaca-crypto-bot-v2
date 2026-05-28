@@ -9,8 +9,12 @@ __pycache__/
 logs/*
 !logs/.gitkeep
 analytics/
+analytics.old/
 ./logs/
 "./logs
+".\\logs\\app.jsonl"
+"\".\\logs\\app.jsonl\""
+".\\logs\\app.jsonl"
 
 # OS
 .DS_Store

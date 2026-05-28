@@ -109,7 +109,7 @@ class BufferedParquetSinkConfig:
     start_background_flusher: bool = True
 
     enforce_schema: Optional[Dict[str, str]] = None
-    file_naming: str = "uuid"  # "uuid" | "counter"
+    file_naming: Optional[str] = None  # "uuid" | "counter" | "timestamp" | "timestamp_counter"
 
     def __post_init__(self) -> None:
         # Cast environment or config values to correct types safely
@@ -137,6 +137,8 @@ class BufferedParquetSinkConfig:
             self.backoff_seconds = 0.75
         else:
             self.backoff_seconds = float(self.backoff_seconds)
+        if self.file_naming is None:
+            self.file_naming = os.getenv("PARQUET_FILE_NAMING", "uuid")
 
 
 # --------------------------------------------------------------------------------------
@@ -184,6 +186,10 @@ class SafeBufferedParquetSink:
 
         # Always flush at process exit as a safety net
         atexit.register(self._atexit_flush)
+
+        # Check write permissions for local URI early
+        if not self._is_s3():
+            self._check_write_permission(self.cfg.base_uri)
 
         LOG.info("parquet_sink_initialized", extra={
             "base_uri": self.cfg.base_uri,
@@ -272,6 +278,27 @@ class SafeBufferedParquetSink:
     def _is_s3(self) -> bool:
         return self.cfg.base_uri.strip().lower().startswith("s3://")
 
+    def _check_write_permission(self, path: str) -> None:
+        """Verify that the active process has write permissions on the target path.
+        
+        Walks up the directory tree to find the first ancestor that exists and checks
+        write permissions on it. Raises PermissionError if write permission is missing.
+        """
+        curr = os.path.abspath(path)
+        while curr:
+            if os.path.exists(curr):
+                if not os.access(curr, os.W_OK):
+                    raise PermissionError(
+                        f"Active process does not have write permissions for target path: '{path}' "
+                        f"(nearest existing ancestor: '{curr}')."
+                    )
+                return
+            parent = os.path.dirname(curr)
+            if parent == curr:  # reached root
+                break
+            curr = parent
+        raise PermissionError(f"No existing ancestor found for path: '{path}' to check write permissions.")
+
     def _folder_for(self, dataset: str, dt: str, hour: Optional[str], symbol: str) -> str:
         base = self.cfg.base_uri.rstrip("/")
         sanitized_symbol = symbol.replace("/", "_")
@@ -280,10 +307,21 @@ class SafeBufferedParquetSink:
         return os.path.join(base, dataset, f"symbol={sanitized_symbol}", f"dt={dt}")
 
     def _next_filename(self, key: Tuple[str, str, Optional[str], str]) -> str:
-        if self.cfg.file_naming == "counter":
+        naming = self.cfg.file_naming
+        if naming == "counter":
             self._counters[key] += 1
             return f"{self._counters[key]:06d}.parquet"
-        return f"{uuid.uuid4().hex}.parquet"
+        elif naming == "timestamp":
+            now = datetime.now(timezone.utc)
+            ts_str = now.strftime("%Y%m%d_%H%M%S_%f")
+            return f"{ts_str}.parquet"
+        elif naming == "timestamp_counter":
+            self._counters[key] += 1
+            now = datetime.now(timezone.utc)
+            ts_str = now.strftime("%Y%m%d_%H%M%S_%f")
+            return f"{ts_str}_{self._counters[key]:06d}.parquet"
+        else:
+            return f"{uuid.uuid4().hex}.parquet"
 
     def _rel_path_for(self, dataset: str, dt: str, hour: Optional[str], symbol: str, key: Tuple[str, str, Optional[str], str]) -> str:
         sanitized_symbol = symbol.replace("/", "_")
@@ -371,6 +409,7 @@ class SafeBufferedParquetSink:
             self._write_parquet_s3(df, out_path, dataset)
         else:
             folder = self._folder_for(dataset, dt_str, hour_str, symbol)
+            self._check_write_permission(folder)
             if self.cfg.make_dirs:
                 os.makedirs(folder, exist_ok=True)
             out_path = os.path.join(folder, self._next_filename(key))

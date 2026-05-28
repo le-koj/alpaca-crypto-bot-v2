@@ -675,7 +675,7 @@ class Backtester:
             )
         except Exception as e:
             # Never crash a backtest on analytics persistence
-            LOG.error("parquet_write_error", extra={"dataset": "bt_trades", "message": str(e)})
+            LOG.error("parquet_write_error", extra={"dataset": "bt_trades", "error_msg": str(e)})
 
         # Keep the raw event for the final trades DataFrame (returned in BacktestResult)
         self._trades.append(rec)
@@ -735,7 +735,7 @@ class Backtester:
                     self.symbol,
                 )
             except Exception as e:
-                LOG.error("parquet_write_error", extra={"dataset": "bt_equity", "message": str(e)})
+                LOG.error("parquet_write_error", extra={"dataset": "bt_equity", "error_msg": str(e)})
             return
         
         # Normal path: append one point for this bar
@@ -753,7 +753,7 @@ class Backtester:
             )
         except Exception as e:
             # Do not crash the backtest; log the error for investigation
-            LOG.error("parquet_write_error", extra={"dataset": "bt_equity", "message": str(e)})
+            LOG.error("parquet_write_error", extra={"dataset": "bt_equity", "error_msg": str(e)})
         
 
 
@@ -1023,7 +1023,7 @@ class Backtester:
             self.sink.close()
             LOG.info("bt_parquet_sink_closed")
         except Exception as e:
-            LOG.error("bt_parquet_close_error", extra={"message": str(e)})
+            LOG.error("bt_parquet_close_error", extra={"error_msg": str(e)})
 
         return BacktestResult(trades=trades_df, equity_curve=eq_df, summary=summary)
 

@@ -51,7 +51,7 @@ def main():
         donchian_length=args.donchian_length,
         atr_period=14,
         rsi_period=14,
-        risk_percentage=0.001,         # dynamic sizing: 0.1% of equity per trade (matches live default)
+        risk_percentage=0.80,         # dynamic sizing: 0.1% of equity per trade (matches live default)
         require_adx=True,
         adx_threshold=30.0,
         require_volume=True,
