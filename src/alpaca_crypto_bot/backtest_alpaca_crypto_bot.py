@@ -197,6 +197,7 @@ class BacktestConfig:
 
     # Analytics/logging
     analytics_uri: str = "./analytics"
+    parquet_naming: str = "timestamp_counter"
 
     def validate(self) -> None:
         """Validate the configuration settings.
@@ -476,6 +477,7 @@ class Backtester:
                     retries=int(os.getenv("PARQUET_RETRIES", "3")),
                     backoff_seconds=float(os.getenv("PARQUET_BACKOFF_SECONDS", "0.75")),
                     start_background_flusher=True,
+                    file_naming=self.cfg.parquet_naming,
                 )
             )
         LOG.info("bt_parquet_sink_ready", extra={"base_uri": os.getenv("ANALYTICS_URI", "./analytics")})

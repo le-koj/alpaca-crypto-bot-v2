@@ -24,7 +24,7 @@ class TestParquetSinkNaming(unittest.TestCase):
         # Ensure env var is absent
         with mock.patch.dict(os.environ, {}, clear=True):
             cfg = BufferedParquetSinkConfig()
-            self.assertEqual(cfg.file_naming, "uuid")
+            self.assertEqual(cfg.file_naming, "timestamp_counter")
 
     def test_config_env_var_custom(self):
         """Verify BufferedParquetSinkConfig reads from PARQUET_FILE_NAMING."""

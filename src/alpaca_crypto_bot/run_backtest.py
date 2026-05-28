@@ -35,6 +35,13 @@ def main():
     parser.add_argument("--days-back", type=int, default=365, help="Number of days of history to download")
     parser.add_argument("--initial-equity", type=float, default=100.0, help="Initial account equity")
     parser.add_argument("--donchian-length", type=int, default=20, help="Donchian Channel lookback window (default: 20)")
+    parser.add_argument(
+        "--parquet-naming",
+        type=str,
+        choices=["uuid", "timestamp", "timestamp_counter"],
+        default="timestamp_counter",
+        help="Filename naming scheme for Parquet sinks (uuid, timestamp, or timestamp_counter)"
+    )
     args = parser.parse_args()
 
     # Get historical bars (or load from CSV)
@@ -58,6 +65,7 @@ def main():
         vol_surge_factor=1.2,
         cooldown_bars=20,
         analytics_uri="./analytics",  # or "s3://my-bucket/alpaca"
+        parquet_naming=args.parquet_naming,
     )
 
     bt = Backtester(data=df, initial_equity=args.initial_equity, config=bt_cfg)

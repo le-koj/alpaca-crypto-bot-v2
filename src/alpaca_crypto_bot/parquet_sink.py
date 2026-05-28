@@ -138,7 +138,7 @@ class BufferedParquetSinkConfig:
         else:
             self.backoff_seconds = float(self.backoff_seconds)
         if self.file_naming is None:
-            self.file_naming = os.getenv("PARQUET_FILE_NAMING", "uuid")
+            self.file_naming = os.getenv("PARQUET_FILE_NAMING", "timestamp_counter")
 
 
 # --------------------------------------------------------------------------------------
