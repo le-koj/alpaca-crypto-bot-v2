@@ -27,7 +27,7 @@ python-dateutil==2.9.0.post0
 pytz==2025.2
 requests==2.32.5
 s3fs==2025.7.0
-setuptools==69.0.3
+setuptools==83.0.0
 six==1.17.0
 smmap==5.0.1
 sseclient-py==1.8.0
